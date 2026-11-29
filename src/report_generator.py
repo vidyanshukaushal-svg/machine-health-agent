@@ -1,0 +1,1953 @@
+"""PDF maintenance report generator for the Machine Health Intelligence Agent.
+
+Builds downloadable in-memory PDF reports using ReportLab from already-computed
+deterministic motor analyses, sensor metrics, and optional cached Gemini output.
+"""
+
+from datetime import datetime
+import io
+from xml.sax.saxutils import escape as xml_escape
+
+import pandas as pd
+from reportlab.lib import colors
+from reportlab.lib.pagesizes import letter
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import inch
+from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
+
+from src.data_audit import build_audit_findings_table, generate_correction_suggestions
+from src.data_quality import QUALITY_SETTINGS_DISCLAIMER, assess_fleet_data_quality
+from src.gemini_explainer import build_deterministic_fleet_summary, summarize_motor_metrics
+from src.historical_monitoring import _prepare_motor_dataframe, analyze_motor_history
+from src.maintenance_explainer import generate_maintenance_explanation
+from src.maintenance_priority import rank_fleet_priorities
+from src.motor_analysis import analyze_motor, analyze_motor_with_quality
+
+STATUS_HEX_COLORS = {
+    "Normal": "#10B981",
+    "Warning": "#F59E0B",
+    "Critical": "#EF4444",
+    "Insufficient Data": "#64748B",
+}
+
+PRIORITY_HEX_COLORS = {
+    "High Priority": "#EF4444",
+    "Medium Priority": "#F59E0B",
+    "Insufficient Data": "#64748B",
+    "Routine Monitoring": "#10B981",
+}
+
+CHANNEL_DEFS = [
+    ("temperature", "Temperature", "°C", "avg_temperature", "max_temperature", None),
+    ("vibration", "Vibration", "mm/s", "avg_vibration", "max_vibration", None),
+    ("rpm", "RPM", "RPM", "avg_rpm", "max_rpm", "min_rpm"),
+]
+
+
+def _is_missing(value):
+    """Return True if value is None, empty string, or NaN/infinite."""
+    if value is None or value == "":
+        return True
+    try:
+        if pd.isna(value):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
+def _safe_text(value, default="N/A"):
+    """Convert any value to XML-escaped text safe for ReportLab Paragraphs."""
+    if _is_missing(value):
+        return xml_escape(str(default))
+    return xml_escape(str(value))
+
+
+def _format_value(value, unit=""):
+    """Format a numeric or optional value cleanly with its engineering unit."""
+    if _is_missing(value):
+        return "N/A"
+    return f"{value} {unit}".strip()
+
+
+def _format_summary_stats(motor_stats, avg_key, max_key, min_key, unit):
+    """Build a compact summary statistics string for a single sensor channel."""
+    if not isinstance(motor_stats, dict) or not motor_stats:
+        return "N/A"
+
+    parts = []
+    if not _is_missing(motor_stats.get(avg_key)):
+        parts.append(f"Avg: {motor_stats[avg_key]} {unit}")
+    if min_key and not _is_missing(motor_stats.get(min_key)):
+        parts.append(f"Min: {motor_stats[min_key]} {unit}")
+    if not _is_missing(motor_stats.get(max_key)):
+        parts.append(f"Max: {motor_stats[max_key]} {unit}")
+
+    return ", ".join(parts) if parts else "N/A"
+
+
+def _build_report_styles():
+    """Return shared ReportLab ParagraphStyles for motor and fleet PDF reports."""
+    styles = getSampleStyleSheet()
+    return {
+        "title": ParagraphStyle(
+            "ReportTitle",
+            parent=styles["Heading1"],
+            fontSize=18,
+            leading=22,
+            textColor=colors.HexColor("#0F172A"),
+            spaceAfter=4,
+        ),
+        "subtitle": ParagraphStyle(
+            "ReportSubtitle",
+            parent=styles["Normal"],
+            fontSize=10,
+            leading=14,
+            textColor=colors.HexColor("#475569"),
+            spaceAfter=12,
+        ),
+        "section": ParagraphStyle(
+            "SectionHeader",
+            parent=styles["Heading2"],
+            fontSize=12,
+            leading=16,
+            textColor=colors.HexColor("#0F172A"),
+            spaceBefore=12,
+            spaceAfter=6,
+        ),
+        "subsection": ParagraphStyle(
+            "SubSectionHeader",
+            parent=styles["Heading3"],
+            fontSize=10.5,
+            leading=14,
+            textColor=colors.HexColor("#0F172A"),
+            spaceBefore=10,
+            spaceAfter=4,
+        ),
+        "body": ParagraphStyle(
+            "ReportBody",
+            parent=styles["Normal"],
+            fontSize=9.5,
+            leading=13.5,
+            textColor=colors.HexColor("#1E293B"),
+            spaceAfter=4,
+        ),
+        "cell": ParagraphStyle(
+            "TableCell",
+            parent=styles["Normal"],
+            fontSize=8.5,
+            leading=11.5,
+            textColor=colors.HexColor("#1E293B"),
+        ),
+        "disclaimer": ParagraphStyle(
+            "DisclaimerStyle",
+            parent=styles["Normal"],
+            fontSize=8.5,
+            leading=12,
+            textColor=colors.HexColor("#334155"),
+        ),
+    }
+
+
+def _build_disclaimer_box(disclaimer_style, custom_text=None):
+    """Build a styled disclaimer box for simulated demonstration reports."""
+    text = custom_text or (
+        "<b>Disclaimer:</b> All sensor readings, percentage thresholds, rankings, and "
+        "explanations in this report are based on simulated demonstration data for learning "
+        "purposes only. This report is not a validated industrial safety limit or failure "
+        "prediction and must not replace qualified engineering inspection."
+    )
+    box = Table([[Paragraph(text, disclaimer_style)]], colWidths=[7.2 * inch])
+    box.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                ("TOPPADDING", (0, 0), (-1, -1), 8),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+            ]
+        )
+    )
+    return box
+
+
+DEFAULT_DATASET_LABEL = "Built-In Sample Data"
+
+
+def _resolve_dataset_label(dataset_label=None):
+    """Return a non-empty dataset provenance label for PDF metadata and notes."""
+    if dataset_label is None:
+        return DEFAULT_DATASET_LABEL
+    text = str(dataset_label).strip()
+    return text or DEFAULT_DATASET_LABEL
+
+
+def generate_motor_report_pdf(
+    motor_analysis,
+    sensor_metrics=None,
+    motor_stats=None,
+    explanation_payload=None,
+    generated_at=None,
+    data_quality=None,
+    dataset_label=DEFAULT_DATASET_LABEL,
+):
+    """Generate a professional PDF maintenance report in memory and return PDF bytes."""
+    if not isinstance(motor_analysis, dict):
+        motor_analysis = {}
+
+    effective_quality = (
+        data_quality
+        if isinstance(data_quality, dict)
+        else motor_analysis.get("data_quality")
+    )
+
+    motor_name = str(motor_analysis.get("motor_name") or "Unknown Motor")
+    overall_status = str(motor_analysis.get("overall_status") or "Insufficient Data")
+    sensor_results = motor_analysis.get("sensor_results")
+    if not isinstance(sensor_results, dict):
+        sensor_results = {}
+
+    if not isinstance(sensor_metrics, dict):
+        sensor_metrics = {}
+
+    if motor_stats is not None and not isinstance(motor_stats, dict):
+        if hasattr(motor_stats, "to_dict"):
+            motor_stats = motor_stats.to_dict()
+        else:
+            motor_stats = {}
+
+    # Reuse supplied explanation or fall back to deterministic rule-based explainer
+    baseline = generate_maintenance_explanation(motor_analysis)
+    active_explanation = (
+        explanation_payload if isinstance(explanation_payload, dict) else baseline
+    )
+
+    timestamp_str = (
+        generated_at
+        if isinstance(generated_at, str) and generated_at.strip()
+        else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=letter,
+        leftMargin=40,
+        rightMargin=40,
+        topMargin=40,
+        bottomMargin=40,
+        title=f"{motor_name} Maintenance Report",
+        pageCompression=0,
+    )
+
+    styles = getSampleStyleSheet()
+    title_style = ParagraphStyle(
+        "ReportTitle",
+        parent=styles["Heading1"],
+        fontSize=18,
+        leading=22,
+        textColor=colors.HexColor("#0F172A"),
+        spaceAfter=4,
+    )
+    subtitle_style = ParagraphStyle(
+        "ReportSubtitle",
+        parent=styles["Normal"],
+        fontSize=10,
+        leading=14,
+        textColor=colors.HexColor("#475569"),
+        spaceAfter=12,
+    )
+    section_style = ParagraphStyle(
+        "SectionHeader",
+        parent=styles["Heading2"],
+        fontSize=12,
+        leading=16,
+        textColor=colors.HexColor("#0F172A"),
+        spaceBefore=12,
+        spaceAfter=6,
+    )
+    body_style = ParagraphStyle(
+        "ReportBody",
+        parent=styles["Normal"],
+        fontSize=9.5,
+        leading=13.5,
+        textColor=colors.HexColor("#1E293B"),
+        spaceAfter=4,
+    )
+    table_cell_style = ParagraphStyle(
+        "TableCell",
+        parent=styles["Normal"],
+        fontSize=8.5,
+        leading=11.5,
+        textColor=colors.HexColor("#1E293B"),
+    )
+    disclaimer_style = ParagraphStyle(
+        "DisclaimerStyle",
+        parent=styles["Normal"],
+        fontSize=8.5,
+        leading=12,
+        textColor=colors.HexColor("#334155"),
+    )
+
+    elements = []
+
+    # 1. Title & Report Metadata
+    resolved_label = _resolve_dataset_label(dataset_label)
+    elements.append(
+        Paragraph("Machine Health Intelligence — Maintenance Report", title_style)
+    )
+    elements.append(
+        Paragraph(
+            f"Generated: {_safe_text(timestamp_str)} | Dataset Source: {_safe_text(resolved_label)} | Simulated Thresholds",
+            subtitle_style,
+        )
+    )
+    if "reviewed" in resolved_label.lower():
+        elements.append(
+            Paragraph(
+                "<i>Note: User-reviewed telemetry reflects approved data-quality cleaning only; "
+                "it does not verify physical machine health improvement.</i>",
+                body_style,
+            )
+        )
+
+    status_color = colors.HexColor(
+        STATUS_HEX_COLORS.get(overall_status, "#64748B")
+    )
+    meta_table = Table(
+        [
+            [
+                Paragraph("<b>Motor ID</b>", table_cell_style),
+                Paragraph(_safe_text(motor_name), table_cell_style),
+                Paragraph("<b>Deterministic Overall Status</b>", table_cell_style),
+                Paragraph(
+                    f"<b><font color='#FFFFFF'>{_safe_text(overall_status)}</font></b>",
+                    table_cell_style,
+                ),
+            ]
+        ],
+        colWidths=[1.1 * inch, 1.8 * inch, 2.2 * inch, 2.1 * inch],
+    )
+    meta_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (2, 0), colors.HexColor("#F1F5F9")),
+                ("BACKGROUND", (3, 0), (3, 0), status_color),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 7),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ]
+        )
+    )
+    elements.append(meta_table)
+
+    # 1b. Data Quality & Reliability Gate (if supplied)
+    if isinstance(effective_quality, dict):
+        q_score = effective_quality.get("quality_score", "N/A")
+        q_cat = effective_quality.get("quality_category", "Unknown")
+        q_trusted = bool(effective_quality.get("is_analysis_trusted", True))
+        q_trust_text = effective_quality.get("trust_summary", "")
+        q_findings = effective_quality.get("findings") or []
+
+        elements.append(Paragraph("Data Quality & Sensor Reliability", section_style))
+        if not q_trusted:
+            warn_box = Table(
+                [
+                    [
+                        Paragraph(
+                            f"<b>UNTRUSTED ANALYSIS WARNING ({_safe_text(q_cat)} — "
+                            f"Score {_safe_text(q_score)}/100):</b> {_safe_text(q_trust_text)} "
+                            "Deterministic health status is preserved for traceability only "
+                            "and must not be relied upon without sensor verification.",
+                            body_style,
+                        )
+                    ]
+                ],
+                colWidths=[7.2 * inch],
+            )
+            warn_box.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FEF2F2")),
+                        ("BOX", (0, 0), (-1, -1), 1.0, colors.HexColor("#EF4444")),
+                        ("TOPPADDING", (0, 0), (-1, -1), 8),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                    ]
+                )
+            )
+            elements.append(warn_box)
+        else:
+            elements.append(
+                Paragraph(
+                    f"<b>Quality Score:</b> {_safe_text(q_score)}/100 "
+                    f"({_safe_text(q_cat)}) &mdash; {_safe_text(q_trust_text)}",
+                    body_style,
+                )
+            )
+        for q_finding in q_findings[:5]:
+            elements.append(Paragraph(f"&bull; {_safe_text(q_finding)}", body_style))
+
+    # 2. Sensor Summary & Historical Statistics Table
+    elements.append(Paragraph("Sensor Telemetry & Historical Statistics", section_style))
+    sensor_rows = [
+        [
+            Paragraph("<b>Channel</b>", table_cell_style),
+            Paragraph("<b>Latest</b>", table_cell_style),
+            Paragraph("<b>Prior Avg</b>", table_cell_style),
+            Paragraph("<b>% Deviation</b>", table_cell_style),
+            Paragraph("<b>Historical Stats</b>", table_cell_style),
+            Paragraph("<b>Channel Status</b>", table_cell_style),
+        ]
+    ]
+
+    for key, label, unit, avg_key, max_key, min_key in CHANNEL_DEFS:
+        ch_metrics = sensor_metrics.get(key, {})
+        if not isinstance(ch_metrics, dict):
+            ch_metrics = {}
+        latest_txt = _format_value(ch_metrics.get("latest"), unit)
+        prior_txt = _format_value(ch_metrics.get("historical_avg"), unit)
+        pct_val = ch_metrics.get("pct_deviation")
+        pct_txt = f"{pct_val} %" if not _is_missing(pct_val) else "N/A"
+        stats_txt = _format_summary_stats(
+            motor_stats, avg_key, max_key, min_key, unit
+        )
+        ch_status = sensor_results.get(key, "Insufficient Data")
+
+        sensor_rows.append(
+            [
+                Paragraph(_safe_text(label), table_cell_style),
+                Paragraph(_safe_text(latest_txt), table_cell_style),
+                Paragraph(_safe_text(prior_txt), table_cell_style),
+                Paragraph(_safe_text(pct_txt), table_cell_style),
+                Paragraph(_safe_text(stats_txt), table_cell_style),
+                Paragraph(_safe_text(ch_status), table_cell_style),
+            ]
+        )
+
+    sensor_table = Table(
+        sensor_rows,
+        colWidths=[
+            0.95 * inch,
+            0.9 * inch,
+            0.9 * inch,
+            0.9 * inch,
+            2.25 * inch,
+            1.3 * inch,
+        ],
+    )
+    sensor_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    elements.append(sensor_table)
+
+    # 3. Detected Findings & Possible Causes to Investigate
+    elements.append(Paragraph("Detected Anomalies & Normal Sensor Findings", section_style))
+    for finding in baseline["findings"]:
+        elements.append(Paragraph(f"&bull; {_safe_text(finding)}", body_style))
+
+    if baseline["possible_causes_to_investigate"]:
+        elements.append(Paragraph("Possible Causes to Investigate", section_style))
+        for cause in baseline["possible_causes_to_investigate"]:
+            elements.append(Paragraph(f"&bull; {_safe_text(cause)}", body_style))
+
+    # 4. Maintenance Explanation (Gemini when cached, otherwise clearly labeled rule-based)
+    has_gemini = (
+        active_explanation.get("source") == "gemini"
+        and bool(str(active_explanation.get("ai_explanation") or "").strip())
+    )
+    if has_gemini:
+        model_label = active_explanation.get("model") or "Gemini"
+        elements.append(
+            Paragraph(
+                f"Gemini AI Maintenance Explanation ({_safe_text(model_label)})",
+                section_style,
+            )
+        )
+        elements.append(
+            Paragraph(_safe_text(active_explanation.get("ai_explanation")), body_style)
+        )
+    else:
+        elements.append(
+            Paragraph(
+                "Rule-Based Maintenance Explanation (Gemini Unavailable or Not Requested)",
+                section_style,
+            )
+        )
+        if active_explanation.get("error"):
+            elements.append(
+                Paragraph(
+                    f"<i>Note: {_safe_text(active_explanation.get('error'))}</i>",
+                    body_style,
+                )
+            )
+        elements.append(
+            Paragraph(
+                _safe_text(
+                    "Summary based on deterministic threshold checks: "
+                    + " ".join(baseline["findings"])
+                ),
+                body_style,
+            )
+        )
+
+    # 5. Recommended Maintenance Action
+    elements.append(Paragraph("Recommended Maintenance Action", section_style))
+    action_text = baseline["recommended_action"]
+    action_bg = "#ECFDF5"
+    action_border = "#10B981"
+    if isinstance(effective_quality, dict) and not effective_quality.get("is_analysis_trusted", True):
+        action_text = (
+            f"UNTRUSTED TELEMETRY — Verify sensor integrity and raw readings before acting "
+            f"on raw status '{overall_status}'. {effective_quality.get('trust_summary', '')}".strip()
+        )
+        action_bg = "#FEF2F2"
+        action_border = "#EF4444"
+    action_box = Table(
+        [[Paragraph(f"<b>{_safe_text(action_text)}</b>", body_style)]],
+        colWidths=[7.2 * inch],
+    )
+    action_box.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(action_bg)),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor(action_border)),
+                ("TOPPADDING", (0, 0), (-1, -1), 8),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+            ]
+        )
+    )
+    elements.append(action_box)
+    elements.append(Spacer(1, 10))
+
+    # 6. Simulated Data & Non-Validated Diagnosis Disclaimer
+    disclaimer_text = (
+        "<b>Disclaimer:</b> All sensor readings, percentage thresholds, and explanations in this "
+        "report are based on simulated demonstration data for learning purposes only. This report "
+        "is not a validated industrial diagnosis and must not replace qualified engineering inspection."
+    )
+    disclaimer_box = Table(
+        [[Paragraph(disclaimer_text, disclaimer_style)]],
+        colWidths=[7.2 * inch],
+    )
+    disclaimer_box.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#F8FAFC")),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                ("TOPPADDING", (0, 0), (-1, -1), 8),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 8),
+                ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+            ]
+        )
+    )
+    elements.append(disclaimer_box)
+
+    doc.build(elements)
+    pdf_bytes = buffer.getvalue()
+    buffer.close()
+    return pdf_bytes
+
+
+def build_fleet_report_data(
+    df,
+    stats_df=None,
+    motor_analyses=None,
+    priority_queue=None,
+    fleet_summary_payload=None,
+    generated_at=None,
+    fleet_quality=None,
+    dataset_label=DEFAULT_DATASET_LABEL,
+):
+    """Assemble deterministic fleet overview, priority queue, and per-motor details."""
+    resolved_label = _resolve_dataset_label(dataset_label)
+    timestamp_str = (
+        generated_at
+        if isinstance(generated_at, str) and generated_at.strip()
+        else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
+        empty_counts = {"Normal": 0, "Warning": 0, "Critical": 0, "Insufficient Data": 0}
+        empty_quality = (
+            fleet_quality
+            if isinstance(fleet_quality, dict)
+            else assess_fleet_data_quality(df)
+        )
+        det_text, det_priorities = build_deterministic_fleet_summary(
+            [], empty_counts, fleet_quality=empty_quality
+        )
+        summary = (
+            fleet_summary_payload
+            if isinstance(fleet_summary_payload, dict)
+            else {
+                "source": "fallback",
+                "model": None,
+                "summary_text": det_text,
+                "recommended_priorities": det_priorities,
+                "error": None,
+            }
+        )
+        return {
+            "generated_at": timestamp_str,
+            "dataset_label": resolved_label,
+            "latest_dataset_timestamp": "N/A",
+            "total_motors": 0,
+            "total_readings": 0,
+            "status_counts": empty_counts,
+            "fleet_quality": empty_quality,
+            "priority_queue": [],
+            "motor_details": [],
+            "fleet_summary_payload": summary,
+        }
+
+    resolved_fleet_quality = (
+        fleet_quality
+        if isinstance(fleet_quality, dict)
+        else assess_fleet_data_quality(df)
+    )
+    motor_quality_map = resolved_fleet_quality.get("motor_quality", {})
+
+    queue = (
+        priority_queue
+        if isinstance(priority_queue, list)
+        else rank_fleet_priorities(df, fleet_quality=resolved_fleet_quality)
+    )
+
+    latest_ts = "N/A"
+    if "timestamp" in df.columns:
+        parsed_ts = pd.to_datetime(df["timestamp"], errors="coerce").dropna()
+        if not parsed_ts.empty:
+            latest_ts = parsed_ts.max().strftime("%Y-%m-%d %H:%M:%S")
+
+    status_counts = {"Normal": 0, "Warning": 0, "Critical": 0, "Insufficient Data": 0}
+    motor_details = []
+
+    for priority_item in queue:
+        motor_id = priority_item["motor_id"]
+        motor_slice = df[df["motor_id"].astype(str) == str(motor_id)]
+        motor_rows = _prepare_motor_dataframe(motor_slice)
+        m_quality = motor_quality_map.get(str(motor_id))
+
+        if isinstance(motor_analyses, dict) and motor_id in motor_analyses:
+            motor_analysis = motor_analyses[motor_id]
+        else:
+            motor_analysis = analyze_motor_with_quality(
+                motor_slice,
+                motor_id=str(motor_id),
+                print_report=False,
+            )
+            if isinstance(m_quality, dict):
+                motor_analysis["data_quality"] = m_quality
+                motor_analysis["quality_score"] = m_quality.get("quality_score")
+                motor_analysis["quality_category"] = m_quality.get("quality_category")
+                motor_analysis["is_analysis_trusted"] = bool(
+                    m_quality.get("is_analysis_trusted", True)
+                )
+                motor_analysis["confidence_level"] = m_quality.get("confidence_level", "High")
+                motor_analysis["trust_summary"] = m_quality.get("trust_summary", "")
+
+        overall_status = motor_analysis.get("overall_status", "Insufficient Data")
+        status_counts[overall_status] = status_counts.get(overall_status, 0) + 1
+
+        motor_history = analyze_motor_history(motor_slice, motor_id)
+        sensor_metrics = summarize_motor_metrics(motor_rows) if not motor_rows.empty else {}
+
+        motor_stats = None
+        if isinstance(stats_df, pd.DataFrame) and not stats_df.empty and "motor_id" in stats_df.columns:
+            matched_stats = stats_df[stats_df["motor_id"].astype(str) == str(motor_id)]
+            if not matched_stats.empty:
+                motor_stats = matched_stats.iloc[0].to_dict()
+
+        motor_details.append(
+            {
+                "motor_id": motor_id,
+                "priority_item": priority_item,
+                "motor_analysis": motor_analysis,
+                "motor_history": motor_history,
+                "motor_quality": m_quality,
+                "sensor_metrics": sensor_metrics,
+                "motor_stats": motor_stats,
+                "baseline_explanation": generate_maintenance_explanation(motor_analysis),
+            }
+        )
+
+    if isinstance(fleet_summary_payload, dict):
+        active_summary = fleet_summary_payload
+    else:
+        det_text, det_priorities = build_deterministic_fleet_summary(
+            queue, status_counts, fleet_quality=resolved_fleet_quality
+        )
+        active_summary = {
+            "source": "fallback",
+            "model": None,
+            "summary_text": det_text,
+            "recommended_priorities": det_priorities,
+            "error": None,
+        }
+
+    return {
+        "generated_at": timestamp_str,
+        "dataset_label": resolved_label,
+        "latest_dataset_timestamp": latest_ts,
+        "total_motors": len(motor_details),
+        "total_readings": len(df),
+        "status_counts": status_counts,
+        "fleet_quality": resolved_fleet_quality,
+        "priority_queue": queue,
+        "motor_details": motor_details,
+        "fleet_summary_payload": active_summary,
+    }
+
+
+def generate_fleet_report_pdf(
+    fleet_report_data,
+    generated_at=None,
+    dataset_label=None,
+):
+    """Generate a professional Fleet Maintenance Intelligence PDF and return bytes."""
+    data = fleet_report_data if isinstance(fleet_report_data, dict) else {}
+    resolved_label = _resolve_dataset_label(
+        dataset_label if dataset_label is not None else data.get("dataset_label")
+    )
+    timestamp_str = (
+        generated_at
+        if isinstance(generated_at, str) and generated_at.strip()
+        else str(data.get("generated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    )
+    latest_ts = str(data.get("latest_dataset_timestamp") or "N/A")
+    total_motors = data.get("total_motors", 0)
+    total_readings = data.get("total_readings", 0)
+    status_counts = data.get("status_counts") or {}
+    priority_queue = data.get("priority_queue") or []
+    motor_details = data.get("motor_details") or []
+    summary_payload = data.get("fleet_summary_payload") or {}
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=letter,
+        leftMargin=40,
+        rightMargin=40,
+        topMargin=40,
+        bottomMargin=40,
+        title="Fleet Maintenance Intelligence Report",
+        pageCompression=0,
+    )
+
+    styles = _build_report_styles()
+    elements = []
+
+    # 1. Header
+    elements.append(
+        Paragraph("Machine Health Intelligence — Fleet Maintenance Report", styles["title"])
+    )
+    elements.append(
+        Paragraph(
+            f"Generated: {_safe_text(timestamp_str)} | Dataset Source: {_safe_text(resolved_label)} | Latest Reading: {_safe_text(latest_ts)}",
+            styles["subtitle"],
+        )
+    )
+    if "reviewed" in resolved_label.lower():
+        elements.append(
+            Paragraph(
+                "<i>Note: User-reviewed telemetry reflects human-approved data cleaning only "
+                "and does not verify improved physical machine health.</i>",
+                styles["body"],
+            )
+        )
+
+    # 2. Fleet Health Overview
+    elements.append(Paragraph("Fleet Health Overview", styles["section"]))
+    overview_table = Table(
+        [
+            [
+                Paragraph("<b>Total Motors</b>", styles["cell"]),
+                Paragraph("<b>Total Readings</b>", styles["cell"]),
+                Paragraph("<b><font color='#FFFFFF'>Normal</font></b>", styles["cell"]),
+                Paragraph("<b><font color='#FFFFFF'>Warning</font></b>", styles["cell"]),
+                Paragraph("<b><font color='#FFFFFF'>Critical</font></b>", styles["cell"]),
+                Paragraph("<b><font color='#FFFFFF'>Insufficient Data</font></b>", styles["cell"]),
+            ],
+            [
+                Paragraph(_safe_text(total_motors, "0"), styles["cell"]),
+                Paragraph(_safe_text(total_readings, "0"), styles["cell"]),
+                Paragraph(_safe_text(status_counts.get("Normal", 0), "0"), styles["cell"]),
+                Paragraph(_safe_text(status_counts.get("Warning", 0), "0"), styles["cell"]),
+                Paragraph(_safe_text(status_counts.get("Critical", 0), "0"), styles["cell"]),
+                Paragraph(_safe_text(status_counts.get("Insufficient Data", 0), "0"), styles["cell"]),
+            ],
+        ],
+        colWidths=[1.1 * inch, 1.15 * inch, 1.1 * inch, 1.1 * inch, 1.1 * inch, 1.65 * inch],
+    )
+    overview_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (1, 0), colors.HexColor("#E2E8F0")),
+                ("BACKGROUND", (2, 0), (2, 0), colors.HexColor(STATUS_HEX_COLORS["Normal"])),
+                ("BACKGROUND", (3, 0), (3, 0), colors.HexColor(STATUS_HEX_COLORS["Warning"])),
+                ("BACKGROUND", (4, 0), (4, 0), colors.HexColor(STATUS_HEX_COLORS["Critical"])),
+                ("BACKGROUND", (5, 0), (5, 0), colors.HexColor(STATUS_HEX_COLORS["Insufficient Data"])),
+                ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F8FAFC")),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    elements.append(overview_table)
+
+    # 2b. Fleet Data Quality & Sensor Reliability Overview
+    fleet_quality = data.get("fleet_quality")
+    if isinstance(fleet_quality, dict) and fleet_quality.get("summary_rows"):
+        elements.append(Paragraph("Fleet Data Quality & Sensor Reliability", styles["section"]))
+        untrusted_cnt = fleet_quality.get("untrusted_motor_count", 0)
+        avg_q = fleet_quality.get("fleet_average_score", 0.0)
+        if untrusted_cnt > 0:
+            elements.append(
+                Paragraph(
+                    f"<b>WARNING:</b> {untrusted_cnt} motor(s) have untrusted telemetry "
+                    f"(Fleet Avg Quality Score: {_safe_text(avg_q)}/100). Verify raw sensor data "
+                    "before acting on untrusted health or priority classifications.",
+                    styles["body"],
+                )
+            )
+        else:
+            elements.append(
+                Paragraph(
+                    f"Fleet Average Data Quality Score: <b>{_safe_text(avg_q)}/100</b> "
+                    f"({_safe_text(fleet_quality.get('fleet_quality_category'))}). All motors passed reliability checks.",
+                    styles["body"],
+                )
+            )
+        q_rows = [
+            [
+                Paragraph("<b>Motor ID</b>", styles["cell"]),
+                Paragraph("<b>Score</b>", styles["cell"]),
+                Paragraph("<b>Quality</b>", styles["cell"]),
+                Paragraph("<b>Trust</b>", styles["cell"]),
+                Paragraph("<b>Missing</b>", styles["cell"]),
+                Paragraph("<b>Invalid</b>", styles["cell"]),
+                Paragraph("<b>Dup</b>", styles["cell"]),
+                Paragraph("<b>Implaus</b>", styles["cell"]),
+                Paragraph("<b>Spikes</b>", styles["cell"]),
+                Paragraph("<b>Flat/Stale</b>", styles["cell"]),
+            ]
+        ]
+        for row in fleet_quality.get("summary_rows", []):
+            q_rows.append(
+                [
+                    Paragraph(_safe_text(row.get("Motor ID")), styles["cell"]),
+                    Paragraph(_safe_text(row.get("Quality Score")), styles["cell"]),
+                    Paragraph(_safe_text(row.get("Quality Category")), styles["cell"]),
+                    Paragraph(_safe_text(row.get("Analysis Trust")), styles["cell"]),
+                    Paragraph(_safe_text(row.get("Missing"), "0"), styles["cell"]),
+                    Paragraph(_safe_text(row.get("Invalid"), "0"), styles["cell"]),
+                    Paragraph(_safe_text(row.get("Duplicates"), "0"), styles["cell"]),
+                    Paragraph(_safe_text(row.get("Implausible"), "0"), styles["cell"]),
+                    Paragraph(_safe_text(row.get("Spikes"), "0"), styles["cell"]),
+                    Paragraph(_safe_text(row.get("Flatline/Stale"), "0"), styles["cell"]),
+                ]
+            )
+        q_table = Table(
+            q_rows,
+            colWidths=[0.85 * inch, 0.55 * inch, 0.9 * inch, 0.8 * inch, 0.65 * inch, 0.65 * inch, 0.55 * inch, 0.7 * inch, 0.65 * inch, 0.9 * inch],
+        )
+        q_table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                    ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
+        )
+        elements.append(q_table)
+
+    # 3. Fleet-Level Summary (Gemini if cached, otherwise deterministic fallback)
+    has_gemini = (
+        summary_payload.get("source") == "gemini"
+        and bool(str(summary_payload.get("summary_text") or "").strip())
+    )
+    if has_gemini:
+        model_label = summary_payload.get("model") or "Gemini"
+        elements.append(
+            Paragraph(f"Gemini AI Fleet Summary ({_safe_text(model_label)})", styles["section"])
+        )
+    else:
+        elements.append(
+            Paragraph(
+                "Deterministic Fleet Summary (Gemini Unavailable or Not Requested)",
+                styles["section"],
+            )
+        )
+        if summary_payload.get("error"):
+            elements.append(
+                Paragraph(f"<i>Note: {_safe_text(summary_payload.get('error'))}</i>", styles["body"])
+            )
+
+    summary_text = summary_payload.get("summary_text")
+    if not summary_text:
+        summary_text, _ = build_deterministic_fleet_summary(priority_queue, status_counts)
+    elements.append(Paragraph(_safe_text(summary_text), styles["body"]))
+
+    # 4. Recommended Inspection Priorities
+    elements.append(Paragraph("Recommended Inspection Priorities", styles["section"]))
+    rec_priorities = summary_payload.get("recommended_priorities") or []
+    if not rec_priorities and priority_queue:
+        _, rec_priorities = build_deterministic_fleet_summary(priority_queue, status_counts)
+    if rec_priorities:
+        for item in rec_priorities:
+            elements.append(Paragraph(f"&bull; {_safe_text(item)}", styles["body"]))
+    else:
+        elements.append(Paragraph("No motor inspection priorities available.", styles["body"]))
+
+    # 5. Ranked Maintenance Priority Queue Table
+    elements.append(Paragraph("Ranked Maintenance Priority Queue", styles["section"]))
+    if not priority_queue:
+        elements.append(Paragraph("No motor priority records available.", styles["body"]))
+    else:
+        queue_rows = [
+            [
+                Paragraph("<b>Rank</b>", styles["cell"]),
+                Paragraph("<b>Motor ID</b>", styles["cell"]),
+                Paragraph("<b>Priority</b>", styles["cell"]),
+                Paragraph("<b>Status</b>", styles["cell"]),
+                Paragraph("<b>Active / Hist</b>", styles["cell"]),
+                Paragraph("<b>Contributing Sensors</b>", styles["cell"]),
+                Paragraph("<b>Recommended Action</b>", styles["cell"]),
+            ]
+        ]
+        queue_styles = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+            ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+            ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+            ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+        ]
+        for row_num, item in enumerate(priority_queue, start=1):
+            prio_cat = str(item.get("priority_category") or "Insufficient Data")
+            prio_hex = PRIORITY_HEX_COLORS.get(prio_cat, "#64748B")
+            queue_styles.append(("BACKGROUND", (2, row_num), (2, row_num), colors.HexColor(prio_hex)))
+            contrib = ", ".join(item.get("contributing_sensors") or []) or "None"
+            queue_rows.append(
+                [
+                    Paragraph(_safe_text(item.get("priority_rank", row_num)), styles["cell"]),
+                    Paragraph(_safe_text(item.get("motor_id")), styles["cell"]),
+                    Paragraph(f"<b><font color='#FFFFFF'>{_safe_text(prio_cat)}</font></b>", styles["cell"]),
+                    Paragraph(_safe_text(item.get("overall_status")), styles["cell"]),
+                    Paragraph(
+                        _safe_text(f"{item.get('active_anomaly_count', 0)} / {item.get('historical_anomaly_count', 0)}"),
+                        styles["cell"],
+                    ),
+                    Paragraph(_safe_text(contrib), styles["cell"]),
+                    Paragraph(_safe_text(item.get("recommended_action")), styles["cell"]),
+                ]
+            )
+
+        queue_table = Table(
+            queue_rows,
+            colWidths=[0.45 * inch, 0.8 * inch, 1.05 * inch, 0.85 * inch, 0.85 * inch, 1.15 * inch, 2.05 * inch],
+        )
+        queue_table.setStyle(TableStyle(queue_styles))
+        elements.append(queue_table)
+
+    # 6. Individual Motor Health, Sensor & Historical Analysis
+    if motor_details:
+        elements.append(Paragraph("Individual Motor Health & Historical Analysis", styles["section"]))
+        for detail in motor_details:
+            m_id = detail.get("motor_id", "Unknown Motor")
+            prio_item = detail.get("priority_item") or {}
+            m_analysis = detail.get("motor_analysis") or {}
+            m_history = detail.get("motor_history") or {}
+            s_metrics = detail.get("sensor_metrics") or {}
+            m_stats = detail.get("motor_stats")
+            baseline = detail.get("baseline_explanation") or generate_maintenance_explanation(m_analysis)
+
+            m_quality = detail.get("motor_quality") or m_analysis.get("data_quality")
+            trust_suffix = ""
+            if isinstance(m_quality, dict):
+                trust_label = "Trusted" if m_quality.get("is_analysis_trusted", True) else "UNTRUSTED"
+                trust_suffix = (
+                    f" | Quality: {m_quality.get('quality_score')}/100 "
+                    f"({m_quality.get('quality_category')} / {trust_label})"
+                )
+
+            elements.append(
+                Paragraph(
+                    f"#{_safe_text(prio_item.get('priority_rank', '-'))} &mdash; "
+                    f"{_safe_text(m_id)} | Priority: {_safe_text(prio_item.get('priority_category'))} | "
+                    f"Status: {_safe_text(m_analysis.get('overall_status'))}{_safe_text(trust_suffix)}",
+                    styles["subsection"],
+                )
+            )
+
+            s_results = m_analysis.get("sensor_results") or {}
+            s_trends = m_history.get("sensor_trends") or {}
+            s_counts = m_history.get("anomaly_counts_by_sensor") or {}
+
+            motor_rows = [
+                [
+                    Paragraph("<b>Channel</b>", styles["cell"]),
+                    Paragraph("<b>Latest</b>", styles["cell"]),
+                    Paragraph("<b>Prior Avg</b>", styles["cell"]),
+                    Paragraph("<b>% Dev</b>", styles["cell"]),
+                    Paragraph("<b>Summary Stats</b>", styles["cell"]),
+                    Paragraph("<b>Status</b>", styles["cell"]),
+                    Paragraph("<b>Trend / Anom</b>", styles["cell"]),
+                ]
+            ]
+            for key, label, unit, avg_k, max_k, min_k in CHANNEL_DEFS:
+                ch_m = s_metrics.get(key) if isinstance(s_metrics.get(key), dict) else {}
+                pct_v = ch_m.get("pct_deviation")
+                trend_dir = (s_trends.get(key) or {}).get("direction", "Insufficient Data")
+                anom_cnt = s_counts.get(key, 0)
+                motor_rows.append(
+                    [
+                        Paragraph(_safe_text(label), styles["cell"]),
+                        Paragraph(_safe_text(_format_value(ch_m.get("latest"), unit)), styles["cell"]),
+                        Paragraph(_safe_text(_format_value(ch_m.get("historical_avg"), unit)), styles["cell"]),
+                        Paragraph(_safe_text(f"{pct_v} %" if not _is_missing(pct_v) else "N/A"), styles["cell"]),
+                        Paragraph(_safe_text(_format_summary_stats(m_stats, avg_k, max_k, min_k, unit)), styles["cell"]),
+                        Paragraph(_safe_text(s_results.get(key, "Insufficient Data")), styles["cell"]),
+                        Paragraph(_safe_text(f"{trend_dir} ({anom_cnt})"), styles["cell"]),
+                    ]
+                )
+
+            motor_table = Table(
+                motor_rows,
+                colWidths=[0.85 * inch, 0.75 * inch, 0.8 * inch, 0.65 * inch, 1.85 * inch, 1.1 * inch, 1.2 * inch],
+            )
+            motor_table.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                        ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                        ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                        ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                        ("TOPPADDING", (0, 0), (-1, -1), 5),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+                    ]
+                )
+            )
+            elements.append(motor_table)
+            elements.append(Spacer(1, 4))
+
+            for reason in prio_item.get("priority_reasons") or []:
+                elements.append(Paragraph(f"&bull; {_safe_text(reason)}", styles["body"]))
+            elements.append(
+                Paragraph(
+                    f"<b>Action:</b> {_safe_text(baseline.get('recommended_action'))}",
+                    styles["body"],
+                )
+            )
+
+    elements.append(Spacer(1, 10))
+    elements.append(_build_disclaimer_box(styles["disclaimer"]))
+
+    doc.build(elements)
+    pdf_bytes = buffer.getvalue()
+    buffer.close()
+    return pdf_bytes
+
+
+def _safe_table_text(value, default="N/A", max_chars=220, chunk_len=20):
+    """Wrap long unbroken tokens, truncate overly long text safely, and XML-escape."""
+    if _is_missing(value):
+        return xml_escape(str(default))
+    raw_str = str(value).replace("\r", " ").replace("\n", " ").strip()
+    if not raw_str:
+        return xml_escape(str(default))
+
+    # Break ultra-long space-free tokens (hashes, malformed strings) so tables never clip
+    wrapped_tokens = []
+    for token in raw_str.split(" "):
+        if len(token) > chunk_len:
+            wrapped_tokens.append(
+                " ".join(token[i : i + chunk_len] for i in range(0, len(token), chunk_len))
+            )
+        else:
+            wrapped_tokens.append(token)
+    joined = " ".join(wrapped_tokens)
+    if len(joined) > max_chars:
+        joined = joined[: max_chars - 3] + "..."
+    return xml_escape(joined)
+
+
+def build_audit_report_data(
+    raw_df=None,
+    metadata=None,
+    fleet_quality=None,
+    findings=None,
+    suggestions=None,
+    audit_trail=None,
+    reviewed_fleet_quality=None,
+    validation_result=None,
+    generated_at=None,
+    decision_log=None,
+):
+    """Assemble structured, immutable data for a Dirty Data Audit PDF report.
+
+    Never mutates raw_df or reviewed_df, never applies corrections, and never
+    triggers Gemini calls. Missing optional fields degrade cleanly to defaults.
+    """
+    timestamp_str = (
+        generated_at
+        if isinstance(generated_at, str) and generated_at.strip()
+        else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+    val_res = validation_result if isinstance(validation_result, dict) else {}
+    resolved_meta = (
+        dict(metadata)
+        if isinstance(metadata, dict)
+        else dict(val_res.get("metadata") or {})
+    )
+    resolved_raw_df = raw_df if isinstance(raw_df, pd.DataFrame) else val_res.get("raw_df")
+    resolved_quality = (
+        fleet_quality
+        if isinstance(fleet_quality, dict)
+        else val_res.get("fleet_quality")
+    )
+    if resolved_quality is None and isinstance(resolved_raw_df, pd.DataFrame) and not resolved_raw_df.empty:
+        resolved_quality = assess_fleet_data_quality(resolved_raw_df)
+    if not isinstance(resolved_quality, dict):
+        resolved_quality = {
+            "total_motors": 0,
+            "trusted_motor_count": 0,
+            "untrusted_motor_count": 0,
+            "fleet_average_score": 0.0,
+            "fleet_quality_category": "Insufficient Data",
+            "motor_quality": {},
+            "summary_rows": [],
+            "settings_disclaimer": QUALITY_SETTINGS_DISCLAIMER,
+        }
+
+    is_valid_upload = bool(val_res.get("is_valid", True))
+    validation_error = val_res.get("error")
+
+    row_count = resolved_meta.get("row_count")
+    if row_count is None and isinstance(resolved_raw_df, pd.DataFrame):
+        row_count = len(resolved_raw_df)
+
+    col_count = resolved_meta.get("column_count")
+    if col_count is None and isinstance(resolved_raw_df, pd.DataFrame):
+        col_count = len(resolved_raw_df.columns)
+
+    clean_metadata = {
+        "filename": resolved_meta.get("filename") or "Uploaded CSV (Unnamed)",
+        "size_bytes": resolved_meta.get("size_bytes"),
+        "row_count": row_count if row_count is not None else 0,
+        "column_count": col_count if col_count is not None else 0,
+        "columns": list(resolved_meta.get("columns") or (list(resolved_raw_df.columns) if isinstance(resolved_raw_df, pd.DataFrame) else [])),
+        "file_sha256": resolved_meta.get("file_sha256") or "N/A",
+    }
+
+    if isinstance(findings, list):
+        resolved_findings = list(findings)
+    elif isinstance(resolved_raw_df, pd.DataFrame) and not resolved_raw_df.empty:
+        resolved_findings = build_audit_findings_table(resolved_raw_df, resolved_quality)
+    else:
+        resolved_findings = []
+
+    if isinstance(suggestions, list):
+        resolved_suggestions = list(suggestions)
+    elif isinstance(resolved_raw_df, pd.DataFrame) and not resolved_raw_df.empty:
+        resolved_suggestions = generate_correction_suggestions(
+            resolved_raw_df, resolved_quality, resolved_findings
+        )
+    else:
+        resolved_suggestions = []
+
+    resolved_trail = []
+    for entry in (audit_trail if isinstance(audit_trail, list) else []):
+        if not isinstance(entry, dict):
+            continue
+        item = dict(entry)
+        item.setdefault("validation_status", "Not Recorded")
+        item.setdefault("validation_warnings", [])
+        item.setdefault(
+            "confirmed_suspicious",
+            item["validation_status"] == "Warning",
+        )
+        resolved_trail.append(item)
+
+    resolved_decisions = [
+        dict(item)
+        for item in (decision_log if isinstance(decision_log, list) else [])
+        if isinstance(item, dict)
+    ]
+
+    val_counts = {"Valid": 0, "Warning": 0, "Invalid": 0}
+    confirmed_suspicious_cnt = 0
+    for item in resolved_trail:
+        v_stat = item.get("validation_status")
+        if v_stat in val_counts:
+            val_counts[v_stat] += 1
+        if item.get("confirmed_suspicious") or v_stat == "Warning":
+            confirmed_suspicious_cnt += 1
+    for item in resolved_decisions:
+        v_stat = item.get("validation_status")
+        if v_stat in val_counts:
+            val_counts[v_stat] += 1
+
+    correction_validation_summary = {
+        "valid_count": val_counts["Valid"],
+        "warning_count": val_counts["Warning"],
+        "invalid_count": val_counts["Invalid"],
+        "confirmed_suspicious_count": confirmed_suspicious_cnt,
+        "applied_count": len(resolved_trail),
+        "rejected_count": sum(1 for d in resolved_decisions if d.get("user_decision") == "Rejected"),
+        "deferred_count": sum(1 for d in resolved_decisions if d.get("user_decision") == "Deferred"),
+    }
+
+    # Map approved audit trail entries onto suggestions without modifying suggestions in-place
+    approved_keys = {
+        (entry.get("row_number"), entry.get("column"), entry.get("issue_type")): entry
+        for entry in resolved_trail
+    }
+    decision_keys = {
+        (entry.get("row_number"), entry.get("column"), entry.get("issue_type")): entry
+        for entry in resolved_decisions
+    }
+    suggestion_rows = []
+    for sug in resolved_suggestions:
+        key = (sug.get("row_number"), sug.get("column"), sug.get("issue_type"))
+        matched_entry = approved_keys.get(key)
+        matched_dec = decision_keys.get(key)
+        copy_sug = dict(sug)
+        if matched_entry:
+            copy_sug["approval_status"] = matched_entry.get("approval_status", "Approved by User")
+            copy_sug["approved_value"] = matched_entry.get("approved_value")
+            copy_sug["validation_status"] = matched_entry.get("validation_status", "Not Recorded")
+        elif matched_dec:
+            copy_sug["approval_status"] = matched_dec.get("user_decision", "Rejected")
+            copy_sug["approved_value"] = None
+            copy_sug["validation_status"] = matched_dec.get("validation_status", "Not Validated")
+        else:
+            copy_sug["approval_status"] = "Pending / Unmodified"
+            copy_sug["approved_value"] = None
+            copy_sug["validation_status"] = "Not Validated"
+        suggestion_rows.append(copy_sug)
+
+    issue_totals = {
+        "missing_cells": 0,
+        "invalid_cells": 0,
+        "exact_duplicate_records": 0,
+        "duplicate_timestamps": 0,
+        "implausible_readings": 0,
+        "sudden_spikes": 0,
+        "suspected_flatlines": 0,
+        "timestamp_gaps": 0,
+        "freshness_stale": 0,
+    }
+    per_motor_quality = []
+    for motor_id, m_rep in (resolved_quality.get("motor_quality") or {}).items():
+        counts = m_rep.get("issue_counts") or {}
+        for k in issue_totals:
+            issue_totals[k] += int(counts.get(k, 0) or 0)
+        per_motor_quality.append(
+            {
+                "motor_id": motor_id,
+                "record_count": m_rep.get("record_count", 0),
+                "quality_score": m_rep.get("quality_score", 0.0),
+                "quality_category": m_rep.get("quality_category", "Insufficient Data"),
+                "is_analysis_trusted": bool(m_rep.get("is_analysis_trusted", False)),
+                "confidence_level": m_rep.get("confidence_level", "Untrusted"),
+                "trust_summary": m_rep.get("trust_summary", ""),
+                "issue_counts": dict(counts),
+            }
+        )
+
+    before_avg = resolved_quality.get("fleet_average_score", 0.0)
+    after_avg = (
+        reviewed_fleet_quality.get("fleet_average_score")
+        if isinstance(reviewed_fleet_quality, dict)
+        else None
+    )
+    score_delta = (
+        round(after_avg - before_avg, 2)
+        if (before_avg is not None and after_avg is not None)
+        else None
+    )
+
+    quality_comparison = {
+        "before_average_score": before_avg,
+        "before_category": resolved_quality.get("fleet_quality_category", "Insufficient Data"),
+        "before_trusted_motors": resolved_quality.get("trusted_motor_count", 0),
+        "before_untrusted_motors": resolved_quality.get("untrusted_motor_count", 0),
+        "has_reviewed_comparison": isinstance(reviewed_fleet_quality, dict),
+        "after_average_score": after_avg,
+        "score_delta": score_delta,
+        "after_category": (
+            reviewed_fleet_quality.get("fleet_quality_category")
+            if isinstance(reviewed_fleet_quality, dict)
+            else None
+        ),
+        "after_trusted_motors": (
+            reviewed_fleet_quality.get("trusted_motor_count")
+            if isinstance(reviewed_fleet_quality, dict)
+            else None
+        ),
+        "after_untrusted_motors": (
+            reviewed_fleet_quality.get("untrusted_motor_count")
+            if isinstance(reviewed_fleet_quality, dict)
+            else None
+        ),
+    }
+
+    return {
+        "generated_at": timestamp_str,
+        "dataset_metadata": clean_metadata,
+        "validation": {
+            "is_valid": is_valid_upload,
+            "error": validation_error,
+        },
+        "fleet_quality": resolved_quality,
+        "per_motor_quality": per_motor_quality,
+        "issue_category_totals": issue_totals,
+        "findings": resolved_findings,
+        "suggestions": suggestion_rows,
+        "audit_trail": resolved_trail,
+        "decision_log": resolved_decisions,
+        "correction_validation_summary": correction_validation_summary,
+        "quality_comparison": quality_comparison,
+        "disclaimer": QUALITY_SETTINGS_DISCLAIMER,
+    }
+
+
+def generate_audit_report_pdf(audit_report_data, generated_at=None):
+    """Generate a professional Dirty Data Audit PDF report in memory (ReportLab)."""
+    data = audit_report_data if isinstance(audit_report_data, dict) else build_audit_report_data()
+    timestamp_str = (
+        generated_at
+        if isinstance(generated_at, str) and generated_at.strip()
+        else str(data.get("generated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    )
+    meta = data.get("dataset_metadata") or {}
+    validation = data.get("validation") or {}
+    fleet_quality = data.get("fleet_quality") or {}
+    issue_totals = data.get("issue_category_totals") or {}
+    findings = data.get("findings") or []
+    suggestions = data.get("suggestions") or []
+    audit_trail = data.get("audit_trail") or []
+    comparison = data.get("quality_comparison") or {}
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=letter,
+        leftMargin=40,
+        rightMargin=40,
+        topMargin=40,
+        bottomMargin=40,
+        title="Dirty Data Audit & Recovery Report",
+        pageCompression=0,
+    )
+
+    styles = _build_report_styles()
+    elements = []
+
+    # 1. Title & Dataset Metadata
+    elements.append(
+        Paragraph("Machine Health Intelligence &mdash; Dirty Data Audit Report", styles["title"])
+    )
+    elements.append(
+        Paragraph(
+            f"Generated: {_safe_text(timestamp_str)} | File: {_safe_table_text(meta.get('filename'), max_chars=80)}",
+            styles["subtitle"],
+        )
+    )
+
+    is_valid = bool(validation.get("is_valid", True))
+    val_status_txt = "Valid CSV Structure" if is_valid else f"Validation Failed: {validation.get('error') or 'Unknown error'}"
+    size_val = meta.get("size_bytes")
+    size_txt = f"{size_val:,} bytes" if isinstance(size_val, (int, float)) and not _is_missing(size_val) else "N/A"
+
+    meta_table = Table(
+        [
+            [
+                Paragraph("<b>Uploaded File</b>", styles["cell"]),
+                Paragraph(_safe_table_text(meta.get("filename"), max_chars=80), styles["cell"]),
+                Paragraph("<b>Rows / Columns</b>", styles["cell"]),
+                Paragraph(
+                    f"{_safe_text(meta.get('row_count'), '0')} rows / {_safe_text(meta.get('column_count'), '0')} cols",
+                    styles["cell"],
+                ),
+            ],
+            [
+                Paragraph("<b>File Size</b>", styles["cell"]),
+                Paragraph(_safe_text(size_txt), styles["cell"]),
+                Paragraph("<b>Validation Status</b>", styles["cell"]),
+                Paragraph(_safe_table_text(val_status_txt, max_chars=120), styles["cell"]),
+            ],
+            [
+                Paragraph("<b>SHA-256 Digest</b>", styles["cell"]),
+                Paragraph(_safe_table_text(meta.get("file_sha256"), max_chars=96, chunk_len=24), styles["cell"]),
+                Paragraph("<b>Raw Data Preserved</b>", styles["cell"]),
+                Paragraph("Yes (audit is non-destructive)", styles["cell"]),
+            ],
+        ],
+        colWidths=[1.15 * inch, 2.45 * inch, 1.3 * inch, 2.3 * inch],
+    )
+    meta_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#F1F5F9")),
+                ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#F1F5F9")),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    elements.append(meta_table)
+
+    # 2. Fleet Quality Overview & Untrusted Telemetry Warning
+    elements.append(Paragraph("Fleet Data Quality Overview", styles["section"]))
+    untrusted_cnt = int(fleet_quality.get("untrusted_motor_count", 0) or 0)
+    if not is_valid or untrusted_cnt > 0:
+        warn_msg = (
+            f"Validation error blocked audit: {validation.get('error')}"
+            if not is_valid
+            else (
+                f"{untrusted_cnt} motor(s) failed reliability checks (Poor or Insufficient Data). "
+                "Data quality is kept separate from machine health; untrusted telemetry must NOT "
+                "be treated as a reliable motor health diagnosis."
+            )
+        )
+        warn_box = Table(
+            [[Paragraph(f"<b>UNTRUSTED TELEMETRY WARNING:</b> {_safe_text(warn_msg)}", styles["body"])]],
+            colWidths=[7.2 * inch],
+        )
+        warn_box.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FEF2F2")),
+                    ("BOX", (0, 0), (-1, -1), 1.0, colors.HexColor("#EF4444")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 7),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 9),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 9),
+                ]
+            )
+        )
+        elements.append(warn_box)
+        elements.append(Spacer(1, 6))
+
+    overview_table = Table(
+        [
+            [
+                Paragraph("<b>Total Motors</b>", styles["cell"]),
+                Paragraph("<b>Fleet Avg Score</b>", styles["cell"]),
+                Paragraph("<b>Fleet Quality</b>", styles["cell"]),
+                Paragraph("<b>Trusted Motors</b>", styles["cell"]),
+                Paragraph("<b>Untrusted Motors</b>", styles["cell"]),
+                Paragraph("<b>Total Audit Findings</b>", styles["cell"]),
+            ],
+            [
+                Paragraph(_safe_text(fleet_quality.get("total_motors"), "0"), styles["cell"]),
+                Paragraph(f"{_safe_text(fleet_quality.get('fleet_average_score'), '0.0')}/100", styles["cell"]),
+                Paragraph(_safe_table_text(fleet_quality.get("fleet_quality_category"), default="Insufficient Data"), styles["cell"]),
+                Paragraph(_safe_text(fleet_quality.get("trusted_motor_count"), "0"), styles["cell"]),
+                Paragraph(_safe_text(untrusted_cnt, "0"), styles["cell"]),
+                Paragraph(_safe_text(len(findings), "0"), styles["cell"]),
+            ],
+        ],
+        colWidths=[1.05 * inch, 1.2 * inch, 1.35 * inch, 1.15 * inch, 1.25 * inch, 1.2 * inch],
+    )
+    overview_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                ("BACKGROUND", (0, 1), (-1, 1), colors.HexColor("#F8FAFC")),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("ALIGN", (0, 0), (-1, -1), "CENTER"),
+                ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+    )
+    elements.append(overview_table)
+
+    # 3. Issue Category Breakdown & Per-Motor Quality Scores
+    elements.append(Paragraph("Issue Category Breakdown", styles["section"]))
+    issue_labels = [
+        ("Missing Cells", issue_totals.get("missing_cells", 0)),
+        ("Invalid / Non-Numeric", issue_totals.get("invalid_cells", 0)),
+        ("Exact Duplicate Records", issue_totals.get("exact_duplicate_records", 0)),
+        ("Duplicate Timestamps", issue_totals.get("duplicate_timestamps", 0)),
+        ("Implausible Readings", issue_totals.get("implausible_readings", 0)),
+        ("Suspected Spikes", issue_totals.get("sudden_spikes", 0)),
+        ("Suspected Flatlines", issue_totals.get("suspected_flatlines", 0)),
+        ("Timestamp Gaps", issue_totals.get("timestamp_gaps", 0)),
+        ("Stale Reference Alerts", issue_totals.get("freshness_stale", 0)),
+    ]
+    cat_rows = [
+        [
+            Paragraph("<b>Issue Category</b>", styles["cell"]),
+            Paragraph("<b>Detected Count</b>", styles["cell"]),
+            Paragraph("<b>Issue Category</b>", styles["cell"]),
+            Paragraph("<b>Detected Count</b>", styles["cell"]),
+        ]
+    ]
+    for idx in range(0, len(issue_labels), 2):
+        left_k, left_v = issue_labels[idx]
+        if idx + 1 < len(issue_labels):
+            right_k, right_v = issue_labels[idx + 1]
+        else:
+            right_k, right_v = "", ""
+        cat_rows.append(
+            [
+                Paragraph(_safe_text(left_k), styles["cell"]),
+                Paragraph(_safe_text(left_v, "0"), styles["cell"]),
+                Paragraph(_safe_text(right_k, ""), styles["cell"]),
+                Paragraph(_safe_text(right_v, "") if right_k else "", styles["cell"]),
+            ]
+        )
+    cat_table = Table(cat_rows, colWidths=[2.5 * inch, 1.1 * inch, 2.5 * inch, 1.1 * inch])
+    cat_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+            ]
+        )
+    )
+    elements.append(cat_table)
+
+    summary_rows = fleet_quality.get("summary_rows") or []
+    if summary_rows:
+        elements.append(Paragraph("Per-Motor Quality Scores & Trust Status", styles["subsection"]))
+        pm_rows = [
+            [
+                Paragraph("<b>Motor ID</b>", styles["cell"]),
+                Paragraph("<b>Records</b>", styles["cell"]),
+                Paragraph("<b>Score</b>", styles["cell"]),
+                Paragraph("<b>Category</b>", styles["cell"]),
+                Paragraph("<b>Trust Status</b>", styles["cell"]),
+                Paragraph("<b>Miss/Inv/Dup</b>", styles["cell"]),
+                Paragraph("<b>Imp/Spk/Flat</b>", styles["cell"]),
+            ]
+        ]
+        for r in summary_rows:
+            pm_rows.append(
+                [
+                    Paragraph(_safe_table_text(r.get("Motor ID"), max_chars=40), styles["cell"]),
+                    Paragraph(_safe_text(r.get("Records"), "0"), styles["cell"]),
+                    Paragraph(_safe_text(r.get("Quality Score"), "0.0"), styles["cell"]),
+                    Paragraph(_safe_table_text(r.get("Quality Category"), max_chars=30), styles["cell"]),
+                    Paragraph(_safe_table_text(r.get("Analysis Trust"), max_chars=25), styles["cell"]),
+                    Paragraph(
+                        f"{_safe_text(r.get('Missing'), '0')}/{_safe_text(r.get('Invalid'), '0')}/{_safe_text(r.get('Duplicates'), '0')}",
+                        styles["cell"],
+                    ),
+                    Paragraph(
+                        f"{_safe_text(r.get('Implausible'), '0')}/{_safe_text(r.get('Spikes'), '0')}/{_safe_text(r.get('Flatline/Stale'), '0')}",
+                        styles["cell"],
+                    ),
+                ]
+            )
+        pm_table = Table(
+            pm_rows,
+            colWidths=[1.15 * inch, 0.7 * inch, 0.7 * inch, 1.2 * inch, 1.0 * inch, 1.2 * inch, 1.25 * inch],
+        )
+        pm_table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                    ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
+        )
+        elements.append(pm_table)
+
+    # 4. Before-and-After Quality Comparison
+    elements.append(Paragraph("Before-and-After Quality Comparison", styles["section"]))
+    if comparison.get("has_reviewed_comparison"):
+        delta_val = comparison.get("score_delta")
+        delta_txt = (
+            f"{delta_val:+.2f}" if isinstance(delta_val, (int, float)) and not _is_missing(delta_val) else "N/A"
+        )
+        comp_table = Table(
+            [
+                [
+                    Paragraph("<b>Stage</b>", styles["cell"]),
+                    Paragraph("<b>Avg Quality Score</b>", styles["cell"]),
+                    Paragraph("<b>Fleet Category</b>", styles["cell"]),
+                    Paragraph("<b>Trusted / Untrusted</b>", styles["cell"]),
+                    Paragraph("<b>Score Delta</b>", styles["cell"]),
+                ],
+                [
+                    Paragraph("Initial Raw Upload", styles["cell"]),
+                    Paragraph(f"{_safe_text(comparison.get('before_average_score'), '0.0')}/100", styles["cell"]),
+                    Paragraph(_safe_table_text(comparison.get("before_category")), styles["cell"]),
+                    Paragraph(
+                        f"{_safe_text(comparison.get('before_trusted_motors'), '0')} / {_safe_text(comparison.get('before_untrusted_motors'), '0')}",
+                        styles["cell"],
+                    ),
+                    Paragraph("Baseline", styles["cell"]),
+                ],
+                [
+                    Paragraph("User-Reviewed Working Copy", styles["cell"]),
+                    Paragraph(f"{_safe_text(comparison.get('after_average_score'), '0.0')}/100", styles["cell"]),
+                    Paragraph(_safe_table_text(comparison.get("after_category")), styles["cell"]),
+                    Paragraph(
+                        f"{_safe_text(comparison.get('after_trusted_motors'), '0')} / {_safe_text(comparison.get('after_untrusted_motors'), '0')}",
+                        styles["cell"],
+                    ),
+                    Paragraph(_safe_text(delta_txt), styles["cell"]),
+                ],
+            ],
+            colWidths=[2.1 * inch, 1.3 * inch, 1.3 * inch, 1.4 * inch, 1.1 * inch],
+        )
+        comp_table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#ECFDF5")]),
+                    ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 5),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ]
+            )
+        )
+        elements.append(comp_table)
+        elements.append(
+            Paragraph(
+                "<i>Note: Quality score improvements reflect data-cleaning actions only and do not "
+                "establish improved physical machine health.</i>",
+                styles["body"],
+            )
+        )
+    else:
+        elements.append(
+            Paragraph(
+                f"Initial Fleet Average Quality Score: <b>{_safe_text(comparison.get('before_average_score'), '0.0')}/100</b> "
+                f"({_safe_table_text(comparison.get('before_category'))}). No reviewed copy comparison available yet.",
+                styles["body"],
+            )
+        )
+
+    # 5. Detailed Audit Findings (with Original Row Numbers)
+    elements.append(Paragraph("Detailed Audit Findings", styles["section"]))
+    if not findings:
+        elements.append(Paragraph("No data quality issues detected in the audited dataset.", styles["body"]))
+    else:
+        max_pdf_findings = 120
+        displayed_findings = findings[:max_pdf_findings]
+        if len(findings) > max_pdf_findings:
+            elements.append(
+                Paragraph(
+                    f"<i>Showing first {max_pdf_findings} of {len(findings)} findings. "
+                    "Export the Audit Findings CSV for the complete row-level log.</i>",
+                    styles["body"],
+                )
+            )
+        f_rows = [
+            [
+                Paragraph("<b>Row #</b>", styles["cell"]),
+                Paragraph("<b>Motor ID</b>", styles["cell"]),
+                Paragraph("<b>Timestamp</b>", styles["cell"]),
+                Paragraph("<b>Column</b>", styles["cell"]),
+                Paragraph("<b>Issue Type</b>", styles["cell"]),
+                Paragraph("<b>Raw Value</b>", styles["cell"]),
+                Paragraph("<b>Details</b>", styles["cell"]),
+            ]
+        ]
+        for item in displayed_findings:
+            f_rows.append(
+                [
+                    Paragraph(_safe_text(item.get("row_number"), "-"), styles["cell"]),
+                    Paragraph(_safe_table_text(item.get("motor_id"), max_chars=36), styles["cell"]),
+                    Paragraph(_safe_table_text(item.get("timestamp"), default="(None)", max_chars=30), styles["cell"]),
+                    Paragraph(_safe_table_text(item.get("column"), max_chars=24), styles["cell"]),
+                    Paragraph(_safe_table_text(item.get("issue_type"), max_chars=30), styles["cell"]),
+                    Paragraph(_safe_table_text(item.get("raw_value"), default="(Empty)", max_chars=45, chunk_len=15), styles["cell"]),
+                    Paragraph(_safe_table_text(item.get("details"), max_chars=140, chunk_len=20), styles["cell"]),
+                ]
+            )
+        f_table = Table(
+            f_rows,
+            colWidths=[0.48 * inch, 0.85 * inch, 1.05 * inch, 0.72 * inch, 0.95 * inch, 1.0 * inch, 2.15 * inch],
+            repeatRows=1,
+        )
+        f_table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                    ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
+        )
+        elements.append(f_table)
+
+    # 6. Correction Review, Validation Outcomes & Approved Audit Trail
+    elements.append(Paragraph("Correction Review & Approval History", styles["section"]))
+    decision_log = data.get("decision_log") or []
+    val_summary = data.get("correction_validation_summary") or {}
+    approved_count = len(audit_trail)
+    pending_count = max(0, len(suggestions) - approved_count - len(decision_log))
+    elements.append(
+        Paragraph(
+            f"Proposed Items / Manual Reviews: <b>{len(suggestions)}</b> | "
+            f"Applied Corrections: <b>{approved_count}</b> | "
+            f"Rejected / Deferred: <b>{len(decision_log)}</b> | "
+            f"Pending / Unmodified: <b>{pending_count}</b>",
+            styles["body"],
+        )
+    )
+    elements.append(
+        Paragraph(
+            f"<b>Validation Summary:</b> Valid={_safe_text(val_summary.get('valid_count', 0), '0')} | "
+            f"Warning={_safe_text(val_summary.get('warning_count', 0), '0')} | "
+            f"Invalid={_safe_text(val_summary.get('invalid_count', 0), '0')} | "
+            f"Confirmed Suspicious Corrections={_safe_text(val_summary.get('confirmed_suspicious_count', 0), '0')}",
+            styles["body"],
+        )
+    )
+
+    if not audit_trail:
+        elements.append(
+            Paragraph(
+                "No user-approved corrections have been applied. Original uploaded raw telemetry remains completely unmodified.",
+                styles["body"],
+            )
+        )
+    else:
+        max_pdf_trail = 100
+        displayed_trail = audit_trail[:max_pdf_trail]
+        t_rows = [
+            [
+                Paragraph("<b>Audit ID / Row</b>", styles["cell"]),
+                Paragraph("<b>Motor / Col</b>", styles["cell"]),
+                Paragraph("<b>Orig &rarr; Approved</b>", styles["cell"]),
+                Paragraph("<b>Validation Outcome</b>", styles["cell"]),
+                Paragraph("<b>Score Impact</b>", styles["cell"]),
+                Paragraph("<b>Contextual Findings & Note</b>", styles["cell"]),
+            ]
+        ]
+        for entry in displayed_trail:
+            v_stat = str(entry.get("validation_status") or "Not Recorded")
+            is_susp_confirmed = bool(entry.get("confirmed_suspicious")) or v_stat == "Warning"
+            val_label = (
+                "Warning (Confirmed Suspicious Value)"
+                if is_susp_confirmed
+                else v_stat
+            )
+
+            s_before = entry.get("quality_score_before")
+            s_after = entry.get("quality_score_after")
+            s_delta = entry.get("quality_score_delta")
+            if (
+                isinstance(s_before, (int, float))
+                and isinstance(s_after, (int, float))
+                and not _is_missing(s_before)
+                and not _is_missing(s_after)
+            ):
+                d_txt = (
+                    f" ({s_delta:+.2f})"
+                    if isinstance(s_delta, (int, float)) and not _is_missing(s_delta)
+                    else ""
+                )
+                impact_txt = f"{s_before} -> {s_after}{d_txt}"
+            else:
+                impact_txt = "N/A"
+
+            warn_list = [str(w) for w in (entry.get("validation_warnings") or []) if not _is_missing(w)]
+            note_txt = str(entry.get("note") or "").strip()
+            findings_parts = list(warn_list)
+            if note_txt:
+                findings_parts.append(f"Note: {note_txt}")
+            findings_txt = " | ".join(findings_parts) if findings_parts else "No warnings"
+
+            orig_v = _safe_table_text(entry.get("original_value"), default="(Empty)", max_chars=28, chunk_len=14)
+            appr_v = _safe_table_text(entry.get("approved_value"), max_chars=28, chunk_len=14)
+
+            t_rows.append(
+                [
+                    Paragraph(
+                        f"{_safe_table_text(entry.get('audit_id'), max_chars=16)}<br/>Row #{_safe_text(entry.get('row_number'), '-')}",
+                        styles["cell"],
+                    ),
+                    Paragraph(
+                        f"{_safe_table_text(entry.get('motor_id'), max_chars=24)}<br/>{_safe_table_text(entry.get('column'), max_chars=20)}",
+                        styles["cell"],
+                    ),
+                    Paragraph(f"{orig_v} &rarr; {appr_v}", styles["cell"]),
+                    Paragraph(_safe_table_text(val_label, max_chars=50), styles["cell"]),
+                    Paragraph(_safe_table_text(impact_txt, max_chars=40), styles["cell"]),
+                    Paragraph(_safe_table_text(findings_txt, max_chars=160, chunk_len=20), styles["cell"]),
+                ]
+            )
+        t_table = Table(
+            t_rows,
+            colWidths=[0.85 * inch, 0.9 * inch, 1.15 * inch, 1.15 * inch, 0.95 * inch, 2.2 * inch],
+            repeatRows=1,
+        )
+        t_table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                    ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
+        )
+        elements.append(t_table)
+
+    # 7. Separate Rejected / Deferred Decisions Section
+    elements.append(Paragraph("Rejected / Deferred Decisions (Not Applied)", styles["section"]))
+    if not decision_log:
+        elements.append(
+            Paragraph(
+                "No rejected or deferred decisions were recorded.",
+                styles["body"],
+            )
+        )
+    else:
+        elements.append(
+            Paragraph(
+                "The items below were explicitly rejected or deferred by the reviewer and "
+                "never modified either raw_df or reviewed_df.",
+                styles["body"],
+            )
+        )
+        d_rows = [
+            [
+                Paragraph("<b>ID / Row</b>", styles["cell"]),
+                Paragraph("<b>Motor / Col</b>", styles["cell"]),
+                Paragraph("<b>Decision</b>", styles["cell"]),
+                Paragraph("<b>Candidate</b>", styles["cell"]),
+                Paragraph("<b>Validation</b>", styles["cell"]),
+                Paragraph("<b>Warnings / Note</b>", styles["cell"]),
+            ]
+        ]
+        for dec in decision_log[:100]:
+            w_list = [str(w) for w in (dec.get("validation_warnings") or []) if not _is_missing(w)]
+            d_note = str(dec.get("note") or "").strip()
+            combined = list(w_list)
+            if d_note:
+                combined.append(f"Note: {d_note}")
+            d_txt = " | ".join(combined) if combined else "No warnings"
+            d_rows.append(
+                [
+                    Paragraph(
+                        f"{_safe_table_text(dec.get('decision_id'), max_chars=16)}<br/>Row #{_safe_text(dec.get('row_number'), '-')}",
+                        styles["cell"],
+                    ),
+                    Paragraph(
+                        f"{_safe_table_text(dec.get('motor_id'), max_chars=24)}<br/>{_safe_table_text(dec.get('column'), max_chars=20)}",
+                        styles["cell"],
+                    ),
+                    Paragraph(_safe_table_text(dec.get("user_decision"), max_chars=20), styles["cell"]),
+                    Paragraph(_safe_table_text(dec.get("candidate_value"), default="(None)", max_chars=30), styles["cell"]),
+                    Paragraph(_safe_table_text(dec.get("validation_status"), default="Not Validated", max_chars=28), styles["cell"]),
+                    Paragraph(_safe_table_text(d_txt, max_chars=160, chunk_len=20), styles["cell"]),
+                ]
+            )
+        d_table = Table(
+            d_rows,
+            colWidths=[0.85 * inch, 0.9 * inch, 0.85 * inch, 0.95 * inch, 1.0 * inch, 2.65 * inch],
+            repeatRows=1,
+        )
+        d_table.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                    ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#FEF2F2")]),
+                    ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                    ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 4),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 4),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+                ]
+            )
+        )
+        elements.append(d_table)
+
+    elements.append(Spacer(1, 10))
+    disclaimer_text = (
+        f"<b>Disclaimer:</b> {_safe_text(data.get('disclaimer') or QUALITY_SETTINGS_DISCLAIMER)} "
+        "This audit report reflects user-uploaded CSV inspection and approved changes only; "
+        "improved data quality scores reflect data cleaning decisions and do NOT establish "
+        "improved physical machine health or validated industrial failure diagnoses."
+    )
+    elements.append(_build_disclaimer_box(styles["disclaimer"], custom_text=disclaimer_text))
+
+    doc.build(elements)
+    pdf_bytes = buffer.getvalue()
+    buffer.close()
+    return pdf_bytes
+

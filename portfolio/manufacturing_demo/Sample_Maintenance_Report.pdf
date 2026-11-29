@@ -1,0 +1,1671 @@
+%PDF-1.4
+%“Œ‹ž ReportLab Generated PDF document (opensource)
+1 0 obj
+<<
+/F1 2 0 R /F2 3 0 R /F3 5 0 R
+>>
+endobj
+2 0 obj
+<<
+/BaseFont /Helvetica /Encoding /WinAnsiEncoding /Name /F1 /Subtype /Type1 /Type /Font
+>>
+endobj
+3 0 obj
+<<
+/BaseFont /Helvetica-Bold /Encoding /WinAnsiEncoding /Name /F2 /Subtype /Type1 /Type /Font
+>>
+endobj
+4 0 obj
+<<
+/Contents 10 0 R /MediaBox [ 0 0 612 792 ] /Parent 9 0 R /Resources <<
+/Font 1 0 R /ProcSet [ /PDF /Text /ImageB /ImageC /ImageI ]
+>> /Rotate 0 /Trans <<
+
+>> 
+  /Type /Page
+>>
+endobj
+5 0 obj
+<<
+/BaseFont /Helvetica-BoldOblique /Encoding /WinAnsiEncoding /Name /F3 /Subtype /Type1 /Type /Font
+>>
+endobj
+6 0 obj
+<<
+/Contents 11 0 R /MediaBox [ 0 0 612 792 ] /Parent 9 0 R /Resources <<
+/Font 1 0 R /ProcSet [ /PDF /Text /ImageB /ImageC /ImageI ]
+>> /Rotate 0 /Trans <<
+
+>> 
+  /Type /Page
+>>
+endobj
+7 0 obj
+<<
+/PageMode /UseNone /Pages 9 0 R /Type /Catalog
+>>
+endobj
+8 0 obj
+<<
+/Author (\(anonymous\)) /CreationDate (D:20261128002348+05'00') /Creator (\(unspecified\)) /Keywords () /ModDate (D:20261128002348+05'00') /Producer (ReportLab PDF Library - \(opensource\)) 
+  /Subject (\(unspecified\)) /Title (Fleet Maintenance Intelligence Report) /Trapped /False
+>>
+endobj
+9 0 obj
+<<
+/Count 2 /Kids [ 4 0 R 6 0 R ] /Type /Pages
+>>
+endobj
+10 0 obj
+<<
+/Length 13873
+>>
+stream
+1 0 0 1 0 0 cm  BT /F1 12 Tf 14.4 TL ET
+q
+1 0 0 1 46 724 cm
+q
+.058824 .090196 .164706 rg
+BT 1 0 0 1 0 4 Tm /F2 18 Tf 22 TL (Machine Health Intelligence \227 Fleet Maintenance Report) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 692 cm
+q
+.278431 .333333 .411765 rg
+BT 1 0 0 1 0 18 Tm /F1 10 Tf 14 TL (Generated: 2026-11-28 08:45:00 | Dataset Source: Simulated Manufacturing Workshop Demo \(PoC Only\) | Latest) Tj T* (Reading: 2026-11-28 08:45:00) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 664 cm
+q
+.058824 .090196 .164706 rg
+BT 1 0 0 1 0 4 Tm /F2 12 Tf 16 TL (Fleet Health Overview) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46.8 611 cm
+q
+.886275 .909804 .941176 rg
+n 0 47 162 -23.5 re f*
+.062745 .72549 .505882 rg
+n 162 47 79.2 -23.5 re f*
+.960784 .619608 .043137 rg
+n 241.2 47 79.2 -23.5 re f*
+.937255 .266667 .266667 rg
+n 320.4 47 79.2 -23.5 re f*
+.392157 .454902 .545098 rg
+n 399.6 47 118.8 -23.5 re f*
+.972549 .980392 .988235 rg
+n 0 23.5 518.4 -23.5 re f*
+0 0 0 rg
+BT /F1 10 Tf 12 TL ET
+q
+1 0 0 1 6 29.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Total Motors) Tj T* ET
+Q
+Q
+q
+1 0 0 1 85.2 29.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Total Readings) Tj T* ET
+Q
+Q
+q
+1 0 0 1 168 29.5 cm
+q
+1 1 1 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Normal) Tj T* ET
+Q
+Q
+q
+1 0 0 1 247.2 29.5 cm
+q
+1 1 1 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Warning) Tj T* ET
+Q
+Q
+q
+1 0 0 1 326.4 29.5 cm
+q
+1 1 1 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Critical) Tj T* ET
+Q
+Q
+q
+1 0 0 1 405.6 29.5 cm
+q
+1 1 1 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Insufficient Data) Tj T* ET
+Q
+Q
+q
+1 0 0 1 6 6 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (3) Tj T* ET
+Q
+Q
+q
+1 0 0 1 85.2 6 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (36) Tj T* ET
+Q
+Q
+q
+1 0 0 1 168 6 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (1) Tj T* ET
+Q
+Q
+q
+1 0 0 1 247.2 6 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (1) Tj T* ET
+Q
+Q
+q
+1 0 0 1 326.4 6 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (1) Tj T* ET
+Q
+Q
+q
+1 0 0 1 405.6 6 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 J
+1 j
+.796078 .835294 .882353 RG
+.75 w
+n 0 47 m 518.4 47 l S
+n 0 0 m 518.4 0 l S
+n 0 0 m 0 47 l S
+n 518.4 0 m 518.4 47 l S
+.5 w
+n 0 23.5 m 518.4 23.5 l S
+n 79.2 0 m 79.2 47 l S
+n 162 0 m 162 47 l S
+n 241.2 0 m 241.2 47 l S
+n 320.4 0 m 320.4 47 l S
+n 399.6 0 m 399.6 47 l S
+Q
+Q
+Q
+q
+1 0 0 1 46 583 cm
+q
+BT 1 0 0 1 0 4 Tm 16 TL /F2 12 Tf .058824 .090196 .164706 rg (Fleet Data Quality & Sensor Reliability) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 563.5 cm
+q
+BT 1 0 0 1 0 4 Tm 13.5 TL /F1 9.5 Tf .117647 .160784 .231373 rg (Fleet Average Data Quality Score: ) Tj /F2 9.5 Tf (100.0/100) Tj /F1 9.5 Tf ( \(Good\). All motors passed reliability checks.) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46.8 481.5 cm
+q
+.886275 .909804 .941176 rg
+n 0 78 518.4 -19.5 re f*
+1 1 1 rg
+n 0 58.5 518.4 -19.5 re f*
+.972549 .980392 .988235 rg
+n 0 39 518.4 -19.5 re f*
+1 1 1 rg
+n 0 19.5 518.4 -19.5 re f*
+0 0 0 rg
+BT /F1 10 Tf 12 TL ET
+q
+1 0 0 1 4 62.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Motor ID) Tj T* ET
+Q
+Q
+q
+1 0 0 1 65.2 62.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Score) Tj T* ET
+Q
+Q
+q
+1 0 0 1 104.8 62.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Quality) Tj T* ET
+Q
+Q
+q
+1 0 0 1 169.6 62.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Trust) Tj T* ET
+Q
+Q
+q
+1 0 0 1 227.2 62.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Missing) Tj T* ET
+Q
+Q
+q
+1 0 0 1 274 62.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Invalid) Tj T* ET
+Q
+Q
+q
+1 0 0 1 320.8 62.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Dup) Tj T* ET
+Q
+Q
+q
+1 0 0 1 360.4 62.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Implaus) Tj T* ET
+Q
+Q
+q
+1 0 0 1 410.8 62.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Spikes) Tj T* ET
+Q
+Q
+q
+1 0 0 1 457.6 62.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Flat/Stale) Tj T* ET
+Q
+Q
+q
+1 0 0 1 4 43 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Motor_01) Tj T* ET
+Q
+Q
+q
+1 0 0 1 65.2 43 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (100.0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 104.8 43 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Good) Tj T* ET
+Q
+Q
+q
+1 0 0 1 169.6 43 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Trusted) Tj T* ET
+Q
+Q
+q
+1 0 0 1 227.2 43 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 274 43 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 320.8 43 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 360.4 43 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 410.8 43 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 457.6 43 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 4 23.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Motor_02) Tj T* ET
+Q
+Q
+q
+1 0 0 1 65.2 23.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (100.0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 104.8 23.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Good) Tj T* ET
+Q
+Q
+q
+1 0 0 1 169.6 23.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Trusted) Tj T* ET
+Q
+Q
+q
+1 0 0 1 227.2 23.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 274 23.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 320.8 23.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 360.4 23.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 410.8 23.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 457.6 23.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 4 4 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Motor_03) Tj T* ET
+Q
+Q
+q
+1 0 0 1 65.2 4 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (100.0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 104.8 4 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Good) Tj T* ET
+Q
+Q
+q
+1 0 0 1 169.6 4 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Trusted) Tj T* ET
+Q
+Q
+q
+1 0 0 1 227.2 4 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 274 4 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 320.8 4 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 360.4 4 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 410.8 4 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 457.6 4 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0) Tj T* ET
+Q
+Q
+q
+1 J
+1 j
+.796078 .835294 .882353 RG
+.75 w
+n 0 78 m 518.4 78 l S
+n 0 0 m 518.4 0 l S
+n 0 0 m 0 78 l S
+n 518.4 0 m 518.4 78 l S
+.5 w
+n 0 58.5 m 518.4 58.5 l S
+n 0 39 m 518.4 39 l S
+n 0 19.5 m 518.4 19.5 l S
+n 61.2 0 m 61.2 78 l S
+n 100.8 0 m 100.8 78 l S
+n 165.6 0 m 165.6 78 l S
+n 223.2 0 m 223.2 78 l S
+n 270 0 m 270 78 l S
+n 316.8 0 m 316.8 78 l S
+n 356.4 0 m 356.4 78 l S
+n 406.8 0 m 406.8 78 l S
+n 453.6 0 m 453.6 78 l S
+Q
+Q
+Q
+q
+1 0 0 1 46 453.5 cm
+q
+.058824 .090196 .164706 rg
+BT 1 0 0 1 0 4 Tm /F2 12 Tf 16 TL (Deterministic Fleet Summary \(Gemini Unavailable or Not Requested\)) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 407 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 31 Tm /F1 9.5 Tf 13.5 TL (Deterministic fleet assessment across 3 motor\(s\): 1 Critical, 1 Warning, 1 Normal, and 0 Insufficient Data. Inspection order:) Tj T* (#1 Motor_02 \(High Priority\); #2 Motor_03 \(Medium Priority\); #3 Motor_01 \(Routine Monitoring\). These simulated) Tj T* (demonstration findings require human maintenance review.) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 379 cm
+q
+.058824 .090196 .164706 rg
+BT 1 0 0 1 0 4 Tm /F2 12 Tf 16 TL (Recommended Inspection Priorities) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 346 cm
+q
+BT 1 0 0 1 0 17.5 Tm 13.5 TL /F1 9.5 Tf .117647 .160784 .231373 rg (\177 #1 Motor_02: High Priority \(Status: Critical; contributing channels: temperature, vibration\). Schedule prompt human) Tj T* (maintenance review and inspect affected channels before making continued operation decisions.) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 315 cm
+q
+BT 1 0 0 1 0 17.5 Tm 13.5 TL /F1 9.5 Tf .117647 .160784 .231373 rg (\177 #2 Motor_03: Medium Priority \(Status: Warning; contributing channels: vibration\). Schedule a timely technician inspection) Tj T* (and monitor contributing sensor trends closely \(subject to human review\).) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 284 cm
+q
+BT 1 0 0 1 0 17.5 Tm 13.5 TL /F1 9.5 Tf .117647 .160784 .231373 rg (\177 #3 Motor_01: Routine Monitoring \(Status: Normal; contributing channels: none\). Continue routine scheduled monitoring) Tj T* (with periodic human review.) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 256 cm
+q
+.058824 .090196 .164706 rg
+BT 1 0 0 1 0 4 Tm /F2 12 Tf 16 TL (Ranked Maintenance Priority Queue) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46.8 60.5 cm
+q
+.886275 .909804 .941176 rg
+n 0 189.5 518.4 -33 re f*
+1 1 1 rg
+n 0 156.5 518.4 -56 re f*
+.972549 .980392 .988235 rg
+n 0 100.5 518.4 -56 re f*
+1 1 1 rg
+n 0 44.5 518.4 -44.5 re f*
+.937255 .266667 .266667 rg
+n 90 156.5 75.6 -56 re f*
+.960784 .619608 .043137 rg
+n 90 100.5 75.6 -56 re f*
+.062745 .72549 .505882 rg
+n 90 44.5 75.6 -44.5 re f*
+0 0 0 rg
+BT /F1 10 Tf 12 TL ET
+q
+1 0 0 1 5 167.25 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Rank) Tj T* ET
+Q
+Q
+q
+1 0 0 1 37.4 167.25 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Motor ID) Tj T* ET
+Q
+Q
+q
+1 0 0 1 95 167.25 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Priority) Tj T* ET
+Q
+Q
+q
+1 0 0 1 170.6 167.25 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Status) Tj T* ET
+Q
+Q
+q
+1 0 0 1 231.8 167.25 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Active / Hist) Tj T* ET
+Q
+Q
+q
+1 0 0 1 293 161.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 14.5 Tm /F2 8.5 Tf 11.5 TL (Contributing) Tj T* (Sensors) Tj T* ET
+Q
+Q
+q
+1 0 0 1 375.8 167.25 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Recommended Action) Tj T* ET
+Q
+Q
+q
+1 0 0 1 5 122.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (1) Tj T* ET
+Q
+Q
+q
+1 0 0 1 37.4 122.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Motor_02) Tj T* ET
+Q
+Q
+q
+1 0 0 1 95 122.75 cm
+q
+1 1 1 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (High Priority) Tj T* ET
+Q
+Q
+q
+1 0 0 1 170.6 122.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Critical) Tj T* ET
+Q
+Q
+q
+1 0 0 1 231.8 122.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (2 / 15) Tj T* ET
+Q
+Q
+q
+1 0 0 1 293 117 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 14.5 Tm /F1 8.5 Tf 11.5 TL (temperature,) Tj T* (vibration) Tj T* ET
+Q
+Q
+q
+1 0 0 1 375.8 105.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 37.5 Tm /F1 8.5 Tf 11.5 TL (Schedule prompt human) Tj T* (maintenance review and inspect) Tj T* (affected channels before making) Tj T* (continued operation decisions.) Tj T* ET
+Q
+Q
+q
+1 0 0 1 5 66.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (2) Tj T* ET
+Q
+Q
+q
+1 0 0 1 37.4 66.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Motor_03) Tj T* ET
+Q
+Q
+q
+1 0 0 1 95 66.75 cm
+q
+1 1 1 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Medium Priority) Tj T* ET
+Q
+Q
+q
+1 0 0 1 170.6 66.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Warning) Tj T* ET
+Q
+Q
+q
+1 0 0 1 231.8 66.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (1 / 3) Tj T* ET
+Q
+Q
+q
+1 0 0 1 293 66.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (vibration) Tj T* ET
+Q
+Q
+q
+1 0 0 1 375.8 49.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 37.5 Tm /F1 8.5 Tf 11.5 TL (Schedule a timely technician) Tj T* (inspection and monitor contributing) Tj T* (sensor trends closely \(subject to) Tj T* (human review\).) Tj T* ET
+Q
+Q
+q
+1 0 0 1 5 16.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (3) Tj T* ET
+Q
+Q
+q
+1 0 0 1 37.4 16.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Motor_01) Tj T* ET
+Q
+Q
+q
+1 0 0 1 95 10.75 cm
+q
+1 1 1 rg
+BT 1 0 0 1 0 14.5 Tm /F2 8.5 Tf 11.5 TL (Routine) Tj T* (Monitoring) Tj T* ET
+Q
+Q
+q
+1 0 0 1 170.6 16.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Normal) Tj T* ET
+Q
+Q
+q
+1 0 0 1 231.8 16.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0 / 0) Tj T* ET
+Q
+Q
+q
+1 0 0 1 293 16.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (None) Tj T* ET
+Q
+Q
+q
+1 0 0 1 375.8 5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 26 Tm /F1 8.5 Tf 11.5 TL (Continue routine scheduled) Tj T* (monitoring with periodic human) Tj T* (review.) Tj T* ET
+Q
+Q
+q
+1 J
+1 j
+.796078 .835294 .882353 RG
+.75 w
+n 0 189.5 m 518.4 189.5 l S
+n 0 0 m 518.4 0 l S
+n 0 0 m 0 189.5 l S
+n 518.4 0 m 518.4 189.5 l S
+.5 w
+n 0 156.5 m 518.4 156.5 l S
+n 0 100.5 m 518.4 100.5 l S
+n 0 44.5 m 518.4 44.5 l S
+n 32.4 0 m 32.4 189.5 l S
+n 90 0 m 90 189.5 l S
+n 165.6 0 m 165.6 189.5 l S
+n 226.8 0 m 226.8 189.5 l S
+n 288 0 m 288 189.5 l S
+n 370.8 0 m 370.8 189.5 l S
+Q
+Q
+Q
+ 
+endstream
+endobj
+11 0 obj
+<<
+/Length 14974
+>>
+stream
+1 0 0 1 0 0 cm  BT /F1 12 Tf 14.4 TL ET
+q
+1 0 0 1 46 730 cm
+q
+BT 1 0 0 1 0 4 Tm 16 TL /F2 12 Tf .058824 .090196 .164706 rg (Individual Motor Health & Historical Analysis) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 706 cm
+q
+BT 1 0 0 1 0 3.5 Tm 14 TL /F3 10.5 Tf .058824 .090196 .164706 rg (#1 \227 Motor_02 | Priority: High Priority | Status: Critical | Quality: 100.0/100 \(Good / Trusted\)) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46.8 581.5 cm
+q
+.886275 .909804 .941176 rg
+n 0 120.5 518.4 -21.5 re f*
+1 1 1 rg
+n 0 99 518.4 -33 re f*
+.972549 .980392 .988235 rg
+n 0 66 518.4 -33 re f*
+1 1 1 rg
+n 0 33 518.4 -33 re f*
+0 0 0 rg
+BT /F1 10 Tf 12 TL ET
+q
+1 0 0 1 5 104 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Channel) Tj T* ET
+Q
+Q
+q
+1 0 0 1 66.2 104 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Latest) Tj T* ET
+Q
+Q
+q
+1 0 0 1 120.2 104 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Prior Avg) Tj T* ET
+Q
+Q
+q
+1 0 0 1 177.8 104 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (% Dev) Tj T* ET
+Q
+Q
+q
+1 0 0 1 224.6 104 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Summary Stats) Tj T* ET
+Q
+Q
+q
+1 0 0 1 357.8 104 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Status) Tj T* ET
+Q
+Q
+q
+1 0 0 1 437 104 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Trend / Anom) Tj T* ET
+Q
+Q
+q
+1 0 0 1 5 76.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Temperature) Tj T* ET
+Q
+Q
+q
+1 0 0 1 66.2 76.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (83.2 \260C) Tj T* ET
+Q
+Q
+q
+1 0 0 1 120.2 76.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (67.22 \260C) Tj T* ET
+Q
+Q
+q
+1 0 0 1 177.8 76.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (23.78 %) Tj T* ET
+Q
+Q
+q
+1 0 0 1 224.6 76.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Avg: 68.55 \260C, Max: 83.2 \260C) Tj T* ET
+Q
+Q
+q
+1 0 0 1 357.8 71 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 14.5 Tm /F1 8.5 Tf 11.5 TL (Anomaly) Tj T* (Detected) Tj T* ET
+Q
+Q
+q
+1 0 0 1 437 76.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Worsening \(5\)) Tj T* ET
+Q
+Q
+q
+1 0 0 1 5 43.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Vibration) Tj T* ET
+Q
+Q
+q
+1 0 0 1 66.2 43.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (4.9 mm/s) Tj T* ET
+Q
+Q
+q
+1 0 0 1 120.2 43.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (3.11 mm/s) Tj T* ET
+Q
+Q
+q
+1 0 0 1 177.8 43.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (57.6 %) Tj T* ET
+Q
+Q
+q
+1 0 0 1 224.6 43.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Avg: 3.26 mm/s, Max: 4.9 mm/s) Tj T* ET
+Q
+Q
+q
+1 0 0 1 357.8 38 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 14.5 Tm /F1 8.5 Tf 11.5 TL (Anomaly) Tj T* (Detected) Tj T* ET
+Q
+Q
+q
+1 0 0 1 437 43.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Worsening \(10\)) Tj T* ET
+Q
+Q
+q
+1 0 0 1 5 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (RPM) Tj T* ET
+Q
+Q
+q
+1 0 0 1 66.2 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (1434 RPM) Tj T* ET
+Q
+Q
+q
+1 0 0 1 120.2 5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 14.5 Tm /F1 8.5 Tf 11.5 TL (1445.91) Tj T* (RPM) Tj T* ET
+Q
+Q
+q
+1 0 0 1 177.8 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0.82 %) Tj T* ET
+Q
+Q
+q
+1 0 0 1 224.6 5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 14.5 Tm /F1 8.5 Tf 11.5 TL (Avg: 1444.92 RPM, Min: 1434) Tj T* (RPM, Max: 1455 RPM) Tj T* ET
+Q
+Q
+q
+1 0 0 1 357.8 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Normal Behaviour) Tj T* ET
+Q
+Q
+q
+1 0 0 1 437 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Stable \(0\)) Tj T* ET
+Q
+Q
+q
+1 J
+1 j
+.796078 .835294 .882353 RG
+.75 w
+n 0 120.5 m 518.4 120.5 l S
+n 0 0 m 518.4 0 l S
+n 0 0 m 0 120.5 l S
+n 518.4 0 m 518.4 120.5 l S
+.5 w
+n 0 99 m 518.4 99 l S
+n 0 66 m 518.4 66 l S
+n 0 33 m 518.4 33 l S
+n 61.2 0 m 61.2 120.5 l S
+n 115.2 0 m 115.2 120.5 l S
+n 172.8 0 m 172.8 120.5 l S
+n 219.6 0 m 219.6 120.5 l S
+n 352.8 0 m 352.8 120.5 l S
+n 432 0 m 432 120.5 l S
+Q
+Q
+Q
+q
+1 0 0 1 46 577.5 cm
+Q
+q
+1 0 0 1 46 564 cm
+q
+BT 1 0 0 1 0 4 Tm 13.5 TL /F1 9.5 Tf .117647 .160784 .231373 rg (\177 Overall status is Critical \(2 active anomalies: temperature, vibration\).) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 546.5 cm
+q
+BT 1 0 0 1 0 4 Tm 13.5 TL /F1 9.5 Tf .117647 .160784 .231373 rg (\177 Worsening sensor trend\(s\): temperature, vibration.) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 529 cm
+q
+BT 1 0 0 1 0 4 Tm 13.5 TL /F1 9.5 Tf .117647 .160784 .231373 rg (\177 Historical anomaly count: 15 recorded event\(s\).) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 511.5 cm
+q
+BT 1 0 0 1 0 4 Tm 13.5 TL /F2 9.5 Tf .117647 .160784 .231373 rg (Action:) Tj /F1 9.5 Tf ( Prompt human maintenance review before continued operation decisions.) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 487.5 cm
+q
+BT 1 0 0 1 0 3.5 Tm 14 TL /F3 10.5 Tf .058824 .090196 .164706 rg (#2 \227 Motor_03 | Priority: Medium Priority | Status: Warning | Quality: 100.0/100 \(Good / Trusted\)) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46.8 374.5 cm
+q
+.886275 .909804 .941176 rg
+n 0 109 518.4 -21.5 re f*
+1 1 1 rg
+n 0 87.5 518.4 -21.5 re f*
+.972549 .980392 .988235 rg
+n 0 66 518.4 -33 re f*
+1 1 1 rg
+n 0 33 518.4 -33 re f*
+0 0 0 rg
+BT /F1 10 Tf 12 TL ET
+q
+1 0 0 1 5 92.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Channel) Tj T* ET
+Q
+Q
+q
+1 0 0 1 66.2 92.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Latest) Tj T* ET
+Q
+Q
+q
+1 0 0 1 120.2 92.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Prior Avg) Tj T* ET
+Q
+Q
+q
+1 0 0 1 177.8 92.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (% Dev) Tj T* ET
+Q
+Q
+q
+1 0 0 1 224.6 92.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Summary Stats) Tj T* ET
+Q
+Q
+q
+1 0 0 1 357.8 92.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Status) Tj T* ET
+Q
+Q
+q
+1 0 0 1 437 92.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Trend / Anom) Tj T* ET
+Q
+Q
+q
+1 0 0 1 5 71 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Temperature) Tj T* ET
+Q
+Q
+q
+1 0 0 1 66.2 71 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (66.0 \260C) Tj T* ET
+Q
+Q
+q
+1 0 0 1 120.2 71 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (61.91 \260C) Tj T* ET
+Q
+Q
+q
+1 0 0 1 177.8 71 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (6.61 %) Tj T* ET
+Q
+Q
+q
+1 0 0 1 224.6 71 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Avg: 62.25 \260C, Max: 66.0 \260C) Tj T* ET
+Q
+Q
+q
+1 0 0 1 357.8 71 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Normal Behaviour) Tj T* ET
+Q
+Q
+q
+1 0 0 1 437 71 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Stable \(0\)) Tj T* ET
+Q
+Q
+q
+1 0 0 1 5 43.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Vibration) Tj T* ET
+Q
+Q
+q
+1 0 0 1 66.2 43.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (5.6 mm/s) Tj T* ET
+Q
+Q
+q
+1 0 0 1 120.2 43.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (2.58 mm/s) Tj T* ET
+Q
+Q
+q
+1 0 0 1 177.8 43.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (116.9 %) Tj T* ET
+Q
+Q
+q
+1 0 0 1 224.6 43.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Avg: 2.83 mm/s, Max: 5.6 mm/s) Tj T* ET
+Q
+Q
+q
+1 0 0 1 357.8 38 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 14.5 Tm /F1 8.5 Tf 11.5 TL (Anomaly) Tj T* (Detected) Tj T* ET
+Q
+Q
+q
+1 0 0 1 437 43.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Worsening \(3\)) Tj T* ET
+Q
+Q
+q
+1 0 0 1 5 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (RPM) Tj T* ET
+Q
+Q
+q
+1 0 0 1 66.2 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (1441 RPM) Tj T* ET
+Q
+Q
+q
+1 0 0 1 120.2 5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 14.5 Tm /F1 8.5 Tf 11.5 TL (1449.27) Tj T* (RPM) Tj T* ET
+Q
+Q
+q
+1 0 0 1 177.8 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0.57 %) Tj T* ET
+Q
+Q
+q
+1 0 0 1 224.6 5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 14.5 Tm /F1 8.5 Tf 11.5 TL (Avg: 1448.58 RPM, Min: 1441) Tj T* (RPM, Max: 1451 RPM) Tj T* ET
+Q
+Q
+q
+1 0 0 1 357.8 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Normal Behaviour) Tj T* ET
+Q
+Q
+q
+1 0 0 1 437 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Stable \(0\)) Tj T* ET
+Q
+Q
+q
+1 J
+1 j
+.796078 .835294 .882353 RG
+.75 w
+n 0 109 m 518.4 109 l S
+n 0 0 m 518.4 0 l S
+n 0 0 m 0 109 l S
+n 518.4 0 m 518.4 109 l S
+.5 w
+n 0 87.5 m 518.4 87.5 l S
+n 0 66 m 518.4 66 l S
+n 0 33 m 518.4 33 l S
+n 61.2 0 m 61.2 109 l S
+n 115.2 0 m 115.2 109 l S
+n 172.8 0 m 172.8 109 l S
+n 219.6 0 m 219.6 109 l S
+n 352.8 0 m 352.8 109 l S
+n 432 0 m 432 109 l S
+Q
+Q
+Q
+q
+1 0 0 1 46 370.5 cm
+Q
+q
+1 0 0 1 46 357 cm
+q
+BT 1 0 0 1 0 4 Tm 13.5 TL /F1 9.5 Tf .117647 .160784 .231373 rg (\177 Overall status is Warning \(1 active anomaly: vibration\).) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 339.5 cm
+q
+BT 1 0 0 1 0 4 Tm 13.5 TL /F1 9.5 Tf .117647 .160784 .231373 rg (\177 Worsening sensor trend\(s\): vibration.) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 322 cm
+q
+BT 1 0 0 1 0 4 Tm 13.5 TL /F1 9.5 Tf .117647 .160784 .231373 rg (\177 Historical anomaly count: 3 recorded event\(s\).) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 304.5 cm
+q
+BT 1 0 0 1 0 4 Tm 13.5 TL /F2 9.5 Tf .117647 .160784 .231373 rg (Action:) Tj /F1 9.5 Tf ( Recommend a timely inspection and continued close monitoring.) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 280.5 cm
+q
+BT 1 0 0 1 0 3.5 Tm 14 TL /F3 10.5 Tf .058824 .090196 .164706 rg (#3 \227 Motor_01 | Priority: Routine Monitoring | Status: Normal | Quality: 100.0/100 \(Good / Trusted\)) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46.8 179 cm
+q
+.886275 .909804 .941176 rg
+n 0 97.5 518.4 -21.5 re f*
+1 1 1 rg
+n 0 76 518.4 -21.5 re f*
+.972549 .980392 .988235 rg
+n 0 54.5 518.4 -21.5 re f*
+1 1 1 rg
+n 0 33 518.4 -33 re f*
+0 0 0 rg
+BT /F1 10 Tf 12 TL ET
+q
+1 0 0 1 5 81 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Channel) Tj T* ET
+Q
+Q
+q
+1 0 0 1 66.2 81 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Latest) Tj T* ET
+Q
+Q
+q
+1 0 0 1 120.2 81 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Prior Avg) Tj T* ET
+Q
+Q
+q
+1 0 0 1 177.8 81 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (% Dev) Tj T* ET
+Q
+Q
+q
+1 0 0 1 224.6 81 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Summary Stats) Tj T* ET
+Q
+Q
+q
+1 0 0 1 357.8 81 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Status) Tj T* ET
+Q
+Q
+q
+1 0 0 1 437 81 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F2 8.5 Tf 11.5 TL (Trend / Anom) Tj T* ET
+Q
+Q
+q
+1 0 0 1 5 59.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Temperature) Tj T* ET
+Q
+Q
+q
+1 0 0 1 66.2 59.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (58.7 \260C) Tj T* ET
+Q
+Q
+q
+1 0 0 1 120.2 59.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (58.72 \260C) Tj T* ET
+Q
+Q
+q
+1 0 0 1 177.8 59.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0.03 %) Tj T* ET
+Q
+Q
+q
+1 0 0 1 224.6 59.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Avg: 58.72 \260C, Max: 59.3 \260C) Tj T* ET
+Q
+Q
+q
+1 0 0 1 357.8 59.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Normal Behaviour) Tj T* ET
+Q
+Q
+q
+1 0 0 1 437 59.5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Stable \(0\)) Tj T* ET
+Q
+Q
+q
+1 0 0 1 5 38 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Vibration) Tj T* ET
+Q
+Q
+q
+1 0 0 1 66.2 38 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (1.9 mm/s) Tj T* ET
+Q
+Q
+q
+1 0 0 1 120.2 38 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (1.95 mm/s) Tj T* ET
+Q
+Q
+q
+1 0 0 1 177.8 38 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (2.34 %) Tj T* ET
+Q
+Q
+q
+1 0 0 1 224.6 38 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Avg: 1.94 mm/s, Max: 2.1 mm/s) Tj T* ET
+Q
+Q
+q
+1 0 0 1 357.8 38 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Normal Behaviour) Tj T* ET
+Q
+Q
+q
+1 0 0 1 437 38 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Stable \(0\)) Tj T* ET
+Q
+Q
+q
+1 0 0 1 5 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (RPM) Tj T* ET
+Q
+Q
+q
+1 0 0 1 66.2 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (1455 RPM) Tj T* ET
+Q
+Q
+q
+1 0 0 1 120.2 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (1455.0 RPM) Tj T* ET
+Q
+Q
+q
+1 0 0 1 177.8 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (0.0 %) Tj T* ET
+Q
+Q
+q
+1 0 0 1 224.6 5 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 14.5 Tm /F1 8.5 Tf 11.5 TL (Avg: 1455.0 RPM, Min: 1453) Tj T* (RPM, Max: 1457 RPM) Tj T* ET
+Q
+Q
+q
+1 0 0 1 357.8 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Normal Behaviour) Tj T* ET
+Q
+Q
+q
+1 0 0 1 437 10.75 cm
+q
+.117647 .160784 .231373 rg
+BT 1 0 0 1 0 3 Tm /F1 8.5 Tf 11.5 TL (Stable \(0\)) Tj T* ET
+Q
+Q
+q
+1 J
+1 j
+.796078 .835294 .882353 RG
+.75 w
+n 0 97.5 m 518.4 97.5 l S
+n 0 0 m 518.4 0 l S
+n 0 0 m 0 97.5 l S
+n 518.4 0 m 518.4 97.5 l S
+.5 w
+n 0 76 m 518.4 76 l S
+n 0 54.5 m 518.4 54.5 l S
+n 0 33 m 518.4 33 l S
+n 61.2 0 m 61.2 97.5 l S
+n 115.2 0 m 115.2 97.5 l S
+n 172.8 0 m 172.8 97.5 l S
+n 219.6 0 m 219.6 97.5 l S
+n 352.8 0 m 352.8 97.5 l S
+n 432 0 m 432 97.5 l S
+Q
+Q
+Q
+q
+1 0 0 1 46 175 cm
+Q
+q
+1 0 0 1 46 161.5 cm
+q
+BT 1 0 0 1 0 4 Tm 13.5 TL /F1 9.5 Tf .117647 .160784 .231373 rg (\177 All channels are normal with no worsening trends or historical anomalies.) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 144 cm
+q
+BT 1 0 0 1 0 4 Tm 13.5 TL /F2 9.5 Tf .117647 .160784 .231373 rg (Action:) Tj /F1 9.5 Tf ( Continue routine monitoring.) Tj T* ET
+Q
+Q
+q
+1 0 0 1 46 130 cm
+Q
+q
+1 0 0 1 46.8 78 cm
+q
+.972549 .980392 .988235 rg
+n 0 52 518.4 -52 re f*
+0 0 0 rg
+BT /F1 10 Tf 12 TL ET
+q
+1 0 0 1 10 8 cm
+q
+BT 1 0 0 1 0 27.5 Tm 12 TL /F2 8.5 Tf .2 .254902 .333333 rg (Disclaimer:) Tj /F1 8.5 Tf ( All sensor readings, percentage thresholds, rankings, and explanations in this report are based on simulated) Tj T* (demonstration data for learning purposes only. This report is not a validated industrial safety limit or failure prediction and must not) Tj T* (replace qualified engineering inspection.) Tj T* ET
+Q
+Q
+q
+1 J
+1 j
+.796078 .835294 .882353 RG
+.75 w
+n 0 52 m 518.4 52 l S
+n 0 0 m 518.4 0 l S
+n 0 0 m 0 52 l S
+n 518.4 0 m 518.4 52 l S
+Q
+Q
+Q
+ 
+endstream
+endobj
+xref
+0 12
+0000000000 65535 f 
+0000000061 00000 n 
+0000000112 00000 n 
+0000000219 00000 n 
+0000000331 00000 n 
+0000000525 00000 n 
+0000000644 00000 n 
+0000000838 00000 n 
+0000000906 00000 n 
+0000001210 00000 n 
+0000001275 00000 n 
+0000015201 00000 n 
+trailer
+<<
+/ID 
+[<bab39725c89fc75b22c594b3083f0e93><bab39725c89fc75b22c594b3083f0e93>]
+% ReportLab generated PDF document -- digest (opensource)
+
+/Info 8 0 R
+/Root 7 0 R
+/Size 12
+>>
+startxref
+30228
+%%EOF

@@ -1,0 +1,29 @@
+# Virtual environment (never commit your local .venv folder)
+.venv/
+venv/
+
+# Python bytecode cache files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Environment variables & API keys (for future Gemini integration)
+.env
+.env.*
+!.env.example
+
+# Streamlit secrets
+.streamlit/secrets.toml
+
+# Local IDE / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Jupyter / test / pytest caches
+.pytest_cache/
+.coverage
+htmlcov/
+# Generated output
+output.txt 
