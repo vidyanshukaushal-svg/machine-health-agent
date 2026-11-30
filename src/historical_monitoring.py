@@ -10,6 +10,7 @@ import pandas as pd
 
 from src.anomaly_detection import detect_percentage_anomaly
 from src.motor_health import analyze_motor_health
+from src.persistence_detection import detect_persistent_warning
 from src.sensor_analysis import calculate_average, calculate_percentage_deviation
 from src.trend_detection import analyze_channel_dynamics
 
@@ -21,6 +22,7 @@ DEFAULT_THRESHOLDS = {
 }
 
 TREND_MIN_READINGS = 4
+DEFAULT_PERSISTENCE_REQUIRED_COUNT = 3
 
 
 def _parse_finite_float(item):
@@ -345,3 +347,110 @@ def analyze_motor_trend_dynamics(df, motor_id, thresholds=None):
         "reading_count": len(motor_df),
         "channel_dynamics": channel_dynamics,
     }
+
+
+def _validate_required_persistence_count(required_count):
+    """Validate that required_count is a strictly positive integer (excluding bool)."""
+    if isinstance(required_count, bool) or not isinstance(required_count, int) or required_count < 1:
+        raise ValueError("required_count must be a positive integer")
+    return required_count
+
+
+def assess_persistence_from_history(
+    history,
+    required_count=DEFAULT_PERSISTENCE_REQUIRED_COUNT,
+    thresholds=None,
+):
+    """Track consecutive 'Anomaly Detected' streaks independently per sensor from history."""
+    req_count = _validate_required_persistence_count(required_count)
+    active_thresholds = thresholds if isinstance(thresholds, dict) else DEFAULT_THRESHOLDS
+
+    hist_dict = history if isinstance(history, dict) else {}
+    raw_status_history = hist_dict.get("status_history")
+    status_entries = raw_status_history if isinstance(raw_status_history, list) else []
+
+    motor_id = hist_dict.get("motor_id") or "Unknown Motor"
+    try:
+        reading_count = int(hist_dict.get("reading_count", len(status_entries)))
+    except (TypeError, ValueError):
+        reading_count = len(status_entries)
+
+    sensor_persistence = {}
+    persistent_sensors = []
+
+    for sensor in active_thresholds:
+        sensor_statuses = []
+        current_streak = 0
+        max_streak = 0
+
+        for entry in status_entries:
+            sensor_results = entry.get("sensor_results") if isinstance(entry, dict) else None
+            status_val = sensor_results.get(sensor) if isinstance(sensor_results, dict) else None
+            sensor_statuses.append(status_val)
+
+            if status_val == "Anomaly Detected":
+                current_streak += 1
+                if current_streak > max_streak:
+                    max_streak = current_streak
+            else:
+                current_streak = 0
+
+        verdict = detect_persistent_warning(sensor_statuses, required_count=req_count)
+        is_persistent = verdict == "Persistent Warning"
+        if is_persistent:
+            persistent_sensors.append(sensor)
+
+        sensor_persistence[sensor] = {
+            "status": verdict,
+            "is_persistent": is_persistent,
+            "current_consecutive_anomalies": current_streak,
+            "max_consecutive_anomalies": max_streak,
+            "required_count": req_count,
+        }
+
+    has_persistent = len(persistent_sensors) > 0
+    return {
+        "motor_id": motor_id,
+        "reading_count": reading_count,
+        "required_count": req_count,
+        "overall_persistence_status": (
+            "Persistent Warning" if has_persistent else "No Persistent Warning"
+        ),
+        "has_persistent_warning": has_persistent,
+        "persistent_sensors": persistent_sensors,
+        "sensor_persistence": sensor_persistence,
+    }
+
+
+def analyze_motor_persistence(
+    df,
+    motor_id,
+    required_count=DEFAULT_PERSISTENCE_REQUIRED_COUNT,
+    thresholds=None,
+    history=None,
+):
+    """Evaluate per-sensor consecutive anomaly persistence for one motor."""
+    req_count = _validate_required_persistence_count(required_count)
+    if isinstance(history, dict):
+        hist_motor_id = history.get("motor_id")
+        if (
+            hist_motor_id is not None
+            and str(hist_motor_id) != ""
+            and motor_id is not None
+            and str(motor_id) != ""
+            and hist_motor_id != motor_id
+        ):
+            raise ValueError(
+                f"Precomputed history motor_id '{hist_motor_id}' does not match requested motor_id '{motor_id}'."
+            )
+        resolved_history = history
+    else:
+        resolved_history = analyze_motor_history(df, motor_id, thresholds=thresholds)
+    result = assess_persistence_from_history(
+        resolved_history,
+        required_count=req_count,
+        thresholds=thresholds,
+    )
+    if result.get("motor_id") == "Unknown Motor" and motor_id:
+        result["motor_id"] = motor_id
+    return result
