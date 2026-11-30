@@ -10,6 +10,7 @@ All displayed telemetry and thresholds are simulated for demonstration only.
 """
 
 import hashlib
+import json
 import logging
 from pathlib import Path
 import math
@@ -374,6 +375,24 @@ def _ai_payload_signature(payload):
     return f"{source}:{digest}"
 
 
+def _decision_payload_signature(decision):
+    """Build a compact deterministic signature covering all PDF-visible decision fields."""
+    if decision is None:
+        return "none"
+    if not isinstance(decision, dict):
+        digest = hashlib.sha256(
+            f"{type(decision).__name__}::{repr(decision)}".encode("utf-8", errors="replace")
+        ).hexdigest()[:12]
+        return f"invalid:{digest}"
+    try:
+        serialized = json.dumps(decision, sort_keys=True, allow_nan=True, default=repr)
+    except Exception:
+        serialized = repr(sorted((str(k), repr(v)) for k, v in decision.items()))
+    digest = hashlib.sha256(serialized.encode("utf-8", errors="replace")).hexdigest()[:12]
+    urgency_tag = str(decision.get("urgency") or "unknown")
+    return f"{urgency_tag}:{digest}"
+
+
 def _get_session_cache_dict(store_key):
     """Return a mutable dict in st.session_state when running inside Streamlit."""
     try:
@@ -549,6 +568,7 @@ def _cached_motor_pdf_bytes(
     _sensor_metrics,
     _motor_stats,
     _explanation_payload,
+    _maintenance_decision=None,
 ):
     """Generate and cache individual motor PDF bytes only when explicitly requested."""
     return generate_motor_report_pdf(
@@ -557,6 +577,7 @@ def _cached_motor_pdf_bytes(
         motor_stats=_motor_stats,
         explanation_payload=_explanation_payload,
         dataset_label=dataset_label,
+        maintenance_decision=_maintenance_decision,
     )
 
 
@@ -583,11 +604,13 @@ def build_motor_pdf_download_fn(
     explanation_payload,
     dataset_label,
     dataset_signature,
+    maintenance_decision=None,
 ):
     """Return a zero-arg callable that builds/caches the motor PDF only on download."""
     report_sig = (
         f"motor_pdf::{dataset_signature}::{selected_motor}::"
-        f"{dataset_label}::{_ai_payload_signature(explanation_payload)}"
+        f"{dataset_label}::{_ai_payload_signature(explanation_payload)}::"
+        f"{_decision_payload_signature(maintenance_decision)}"
     )
 
     def _download():
@@ -600,6 +623,7 @@ def build_motor_pdf_download_fn(
                 sensor_metrics,
                 motor_stats,
                 explanation_payload,
+                maintenance_decision,
             )
             log_safe_event(
                 logger,
@@ -2180,6 +2204,7 @@ def render_motor_analytics_section(bundle):
                 explanation_payload=cached_explanation,
                 dataset_label=dataset_label,
                 dataset_signature=dataset_signature,
+                maintenance_decision=motor_detail.get("decision"),
             )
             st.download_button(
                 label="Download PDF Report",

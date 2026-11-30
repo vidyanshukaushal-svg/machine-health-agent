@@ -6,6 +6,8 @@ deterministic motor analyses, sensor metrics, and optional cached Gemini output.
 
 from datetime import datetime
 import io
+import math
+import re
 from xml.sax.saxutils import escape as xml_escape
 
 import pandas as pd
@@ -16,9 +18,22 @@ from reportlab.lib.units import inch
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle
 
 from src.data_audit import build_audit_findings_table, generate_correction_suggestions
-from src.data_quality import QUALITY_SETTINGS_DISCLAIMER, assess_fleet_data_quality
+from src.data_quality import (
+    DEFAULT_QUALITY_CONFIG,
+    QUALITY_SETTINGS_DISCLAIMER,
+    assess_fleet_data_quality,
+)
 from src.gemini_explainer import build_deterministic_fleet_summary, summarize_motor_metrics
 from src.historical_monitoring import _prepare_motor_dataframe, analyze_motor_history
+from src.maintenance_decision import (
+    DECISION_DISCLAIMER,
+    URGENCY_ELEVATED_WATCHLIST,
+    URGENCY_LEVEL_ORDER,
+    URGENCY_PRIORITY_INSPECTION,
+    URGENCY_ROUTINE_MONITORING,
+    URGENCY_URGENT_REVIEW,
+    URGENCY_VERIFY_TELEMETRY,
+)
 from src.maintenance_explainer import generate_maintenance_explanation
 from src.maintenance_priority import rank_fleet_priorities
 from src.motor_analysis import analyze_motor, analyze_motor_with_quality
@@ -37,6 +52,18 @@ PRIORITY_HEX_COLORS = {
     "Routine Monitoring": "#10B981",
 }
 
+URGENCY_HEX_COLORS = {
+    URGENCY_VERIFY_TELEMETRY: "#EF4444",
+    URGENCY_URGENT_REVIEW: "#EF4444",
+    URGENCY_PRIORITY_INSPECTION: "#F59E0B",
+    URGENCY_ELEVATED_WATCHLIST: "#2563EB",
+    URGENCY_ROUTINE_MONITORING: "#10B981",
+}
+
+_ALLOWED_PDF_QUALITY_CATEGORIES = frozenset({"Good", "Fair", "Poor", "Insufficient Data"})
+_CHECKLIST_REQUIRED_KEYS = frozenset({"category", "priority", "check", "trigger_reason"})
+_XML_CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
 CHANNEL_DEFS = [
     ("temperature", "Temperature", "°C", "avg_temperature", "max_temperature", None),
     ("vibration", "Vibration", "mm/s", "avg_vibration", "max_vibration", None),
@@ -44,10 +71,19 @@ CHANNEL_DEFS = [
 ]
 
 
+def _clean_pdf_text(value):
+    """Strip XML-illegal ASCII control chars while keeping normal whitespace intact."""
+    return _XML_CONTROL_CHARS_RE.sub("", str(value))
+
+
 def _is_missing(value):
-    """Return True if value is None, empty string, or NaN/infinite."""
-    if value is None or value == "":
+    """Return True if value is None, empty/whitespace string, non-finite float, or NaN."""
+    if value is None:
         return True
+    if isinstance(value, str):
+        return not _clean_pdf_text(value).strip()
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return not math.isfinite(float(value))
     try:
         if pd.isna(value):
             return True
@@ -59,8 +95,13 @@ def _is_missing(value):
 def _safe_text(value, default="N/A"):
     """Convert any value to XML-escaped text safe for ReportLab Paragraphs."""
     if _is_missing(value):
-        return xml_escape(str(default))
-    return xml_escape(str(value))
+        fallback = _clean_pdf_text(default)
+        return xml_escape(fallback if fallback.strip() else "N/A")
+    cleaned = _clean_pdf_text(value)
+    if not cleaned.strip():
+        fallback = _clean_pdf_text(default)
+        return xml_escape(fallback if fallback.strip() else "N/A")
+    return xml_escape(cleaned)
 
 
 def _format_value(value, unit=""):
@@ -184,6 +225,181 @@ def _resolve_dataset_label(dataset_label=None):
     return text or DEFAULT_DATASET_LABEL
 
 
+def _get_pdf_fair_min_threshold():
+    """Return shared data-quality fair_min threshold safely without failing on config issues."""
+    try:
+        raw = DEFAULT_QUALITY_CONFIG.get("category_thresholds", {}).get("fair_min", 60.0)
+        if not isinstance(raw, bool) and isinstance(raw, (int, float)):
+            val = float(raw)
+            if math.isfinite(val) and 0.0 <= val <= 100.0:
+                return val
+    except Exception:
+        pass
+    return 60.0
+
+
+def _validate_and_normalize_decision_for_pdf(decision):
+    """Strictly validate an optional maintenance_decision dict for PDF rendering.
+
+    Returns (normalized_dict_or_none, error_reason_or_none).
+    Missing, malformed, or contradictory fields fail closed.
+    """
+    if not isinstance(decision, dict) or not decision:
+        return None, "decision payload must be a non-empty dictionary"
+
+    required_keys = (
+        "motor_id",
+        "overall_status",
+        "urgency",
+        "urgency_level",
+        "is_analysis_trusted",
+        "deterministic_summary",
+        "recommended_action",
+        "reasoning",
+        "evidence",
+        "conflicting_evidence",
+        "inspection_checklist",
+    )
+    missing = [k for k in required_keys if k not in decision]
+    if missing:
+        return None, f"missing required field(s): {', '.join(missing)}"
+
+    cleaned_strs = {}
+    for str_key in (
+        "motor_id",
+        "overall_status",
+        "urgency",
+        "deterministic_summary",
+        "recommended_action",
+    ):
+        val = decision.get(str_key)
+        if not isinstance(val, str):
+            return None, f"field '{str_key}' must be a non-empty string"
+        cleaned = _clean_pdf_text(val).strip()
+        if not cleaned:
+            return None, f"field '{str_key}' must be a non-empty string"
+        cleaned_strs[str_key] = cleaned
+
+    urgency = cleaned_strs["urgency"]
+    if urgency not in URGENCY_LEVEL_ORDER:
+        return None, f"unrecognized urgency '{urgency}'"
+
+    urgency_level = decision.get("urgency_level")
+    if isinstance(urgency_level, bool) or not isinstance(urgency_level, int):
+        return None, "field 'urgency_level' must be an integer"
+    if urgency_level != URGENCY_LEVEL_ORDER[urgency]:
+        return None, f"contradictory urgency_level={urgency_level} for urgency '{urgency}'"
+
+    is_trusted = decision.get("is_analysis_trusted")
+    if not isinstance(is_trusted, bool):
+        return None, "field 'is_analysis_trusted' must be a boolean"
+
+    q_score = decision.get("data_quality_score")
+    if q_score is not None:
+        if (
+            isinstance(q_score, bool)
+            or not isinstance(q_score, (int, float))
+            or not math.isfinite(float(q_score))
+            or float(q_score) < 0.0
+            or float(q_score) > 100.0
+        ):
+            return None, "field 'data_quality_score' must be None or finite 0-100"
+        q_score = float(q_score)
+
+    q_cat = decision.get("data_quality_category")
+    if q_cat is not None:
+        if not isinstance(q_cat, str):
+            return None, "field 'data_quality_category' must be None or a recognized category"
+        q_cat_clean = _clean_pdf_text(q_cat).strip()
+        if q_cat_clean not in _ALLOWED_PDF_QUALITY_CATEGORIES:
+            return None, f"unrecognized data_quality_category '{q_cat_clean}'"
+        q_cat = q_cat_clean
+
+    fair_min = _get_pdf_fair_min_threshold()
+    if is_trusted and (
+        q_cat in ("Poor", "Insufficient Data")
+        or (q_score is not None and q_score < fair_min)
+    ):
+        return None, "contradictory is_analysis_trusted=True with Poor/low quality metadata"
+
+    persistence_status = decision.get("persistence_status")
+    if persistence_status is not None:
+        if not isinstance(persistence_status, str) or not _clean_pdf_text(persistence_status).strip():
+            return None, "field 'persistence_status' must be a non-empty string when supplied"
+        persistence_status = _clean_pdf_text(persistence_status).strip()
+
+    persistent_sensors_raw = decision.get("persistent_sensors")
+    persistent_sensors = []
+    if persistent_sensors_raw is not None:
+        if not isinstance(persistent_sensors_raw, list):
+            return None, "field 'persistent_sensors' must be a list of strings"
+        for item in persistent_sensors_raw:
+            if not isinstance(item, str) or not _clean_pdf_text(item).strip():
+                return None, "field 'persistent_sensors' must contain non-empty strings"
+            persistent_sensors.append(_clean_pdf_text(item).strip())
+
+    detected_pattern = decision.get("detected_pattern")
+    if detected_pattern is not None:
+        if not isinstance(detected_pattern, str) or not _clean_pdf_text(detected_pattern).strip():
+            return None, "field 'detected_pattern' must be a non-empty string when supplied"
+        detected_pattern = _clean_pdf_text(detected_pattern).strip()
+
+    cleaned_lists = {}
+    for list_key in ("reasoning", "evidence", "conflicting_evidence"):
+        raw_list = decision.get(list_key)
+        if not isinstance(raw_list, list):
+            return None, f"field '{list_key}' must be a list of strings"
+        items = []
+        for entry in raw_list:
+            if not isinstance(entry, str) or not _clean_pdf_text(entry).strip():
+                return None, f"field '{list_key}' must contain non-empty strings"
+            items.append(_clean_pdf_text(entry).strip())
+        cleaned_lists[list_key] = items
+
+    raw_checklist = decision.get("inspection_checklist")
+    if not isinstance(raw_checklist, list):
+        return None, "field 'inspection_checklist' must be a list of step dictionaries"
+    cleaned_checklist = []
+    for step in raw_checklist:
+        if not isinstance(step, dict) or not _CHECKLIST_REQUIRED_KEYS.issubset(step.keys()):
+            return None, "each inspection_checklist entry must be a dict with required fields"
+        cleaned_step = {}
+        for req_k in ("priority", "category", "check", "trigger_reason"):
+            val = step.get(req_k)
+            if not isinstance(val, str) or not _clean_pdf_text(val).strip():
+                return None, f"inspection_checklist step field '{req_k}' must be a non-empty string"
+            cleaned_step[req_k] = _clean_pdf_text(val).strip()
+        cleaned_checklist.append(cleaned_step)
+
+    disclaimer = decision.get("disclaimer")
+    if disclaimer is not None:
+        if not isinstance(disclaimer, str) or not _clean_pdf_text(disclaimer).strip():
+            return None, "field 'disclaimer' must be a non-empty string when supplied"
+        disclaimer = _clean_pdf_text(disclaimer).strip()
+    else:
+        disclaimer = DECISION_DISCLAIMER
+
+    return {
+        "motor_id": cleaned_strs["motor_id"],
+        "overall_status": cleaned_strs["overall_status"],
+        "urgency": urgency,
+        "urgency_level": urgency_level,
+        "is_analysis_trusted": is_trusted,
+        "data_quality_score": q_score,
+        "data_quality_category": q_cat,
+        "persistence_status": persistence_status,
+        "persistent_sensors": persistent_sensors,
+        "detected_pattern": detected_pattern,
+        "deterministic_summary": cleaned_strs["deterministic_summary"],
+        "recommended_action": cleaned_strs["recommended_action"],
+        "reasoning": cleaned_lists["reasoning"],
+        "evidence": cleaned_lists["evidence"],
+        "conflicting_evidence": cleaned_lists["conflicting_evidence"],
+        "inspection_checklist": cleaned_checklist,
+        "disclaimer": disclaimer,
+    }, None
+
+
 def generate_motor_report_pdf(
     motor_analysis,
     sensor_metrics=None,
@@ -192,6 +408,7 @@ def generate_motor_report_pdf(
     generated_at=None,
     data_quality=None,
     dataset_label=DEFAULT_DATASET_LABEL,
+    maintenance_decision=None,
 ):
     """Generate a professional PDF maintenance report in memory and return PDF bytes."""
     if not isinstance(motor_analysis, dict):
@@ -222,6 +439,12 @@ def generate_motor_report_pdf(
     baseline = generate_maintenance_explanation(motor_analysis)
     active_explanation = (
         explanation_payload if isinstance(explanation_payload, dict) else baseline
+    )
+    decision_supplied = maintenance_decision is not None
+    norm_decision, _decision_error = (
+        _validate_and_normalize_decision_for_pdf(maintenance_decision)
+        if decision_supplied
+        else (None, None)
     )
 
     timestamp_str = (
@@ -395,6 +618,207 @@ def generate_motor_report_pdf(
         for q_finding in q_findings[:5]:
             elements.append(Paragraph(f"&bull; {_safe_text(q_finding)}", body_style))
 
+    # 1c. Deterministic Maintenance Decision (Authoritative Python Decision Section)
+    elements.append(Paragraph("Deterministic Maintenance Decision", section_style))
+    if norm_decision is not None:
+        d_urg = norm_decision["urgency"]
+        d_level = norm_decision["urgency_level"]
+        d_status = norm_decision["overall_status"]
+        d_trusted = norm_decision["is_analysis_trusted"]
+        d_qscore = norm_decision.get("data_quality_score")
+        d_qcat = norm_decision.get("data_quality_category")
+        d_pers = norm_decision.get("persistence_status")
+        d_psensors = norm_decision.get("persistent_sensors") or []
+        d_pattern = norm_decision.get("detected_pattern")
+
+        urg_color = colors.HexColor(URGENCY_HEX_COLORS.get(d_urg, "#64748B"))
+        d_status_color = colors.HexColor(STATUS_HEX_COLORS.get(d_status, "#64748B"))
+        pers_txt = d_pers or "N/A"
+        if d_psensors:
+            pers_txt = f"{pers_txt} ({', '.join(d_psensors)})"
+        if d_qcat and d_qscore is not None:
+            qual_txt = f"{d_qcat} ({d_qscore:.1f}/100)"
+        elif d_qcat:
+            qual_txt = d_qcat
+        elif d_qscore is not None:
+            qual_txt = f"{d_qscore:.1f}/100"
+        else:
+            qual_txt = "N/A"
+
+        decision_meta = Table(
+            [
+                [
+                    Paragraph("<b>Urgency</b>", table_cell_style),
+                    Paragraph(
+                        f"<b><font color='#FFFFFF'>{_safe_text(d_urg)} (Level {d_level}/5)</font></b>",
+                        table_cell_style,
+                    ),
+                    Paragraph("<b>Maintenance Status</b>", table_cell_style),
+                    Paragraph(
+                        f"<b><font color='#FFFFFF'>{_safe_text(d_status)}</font></b>",
+                        table_cell_style,
+                    ),
+                ],
+                [
+                    Paragraph("<b>Analysis Trust</b>", table_cell_style),
+                    Paragraph(
+                        _safe_text("Trusted" if d_trusted else "UNTRUSTED"),
+                        table_cell_style,
+                    ),
+                    Paragraph("<b>Data Quality</b>", table_cell_style),
+                    Paragraph(_safe_text(qual_txt), table_cell_style),
+                ],
+                [
+                    Paragraph("<b>Persistence</b>", table_cell_style),
+                    Paragraph(_safe_text(pers_txt), table_cell_style),
+                    Paragraph("<b>Detected Pattern</b>", table_cell_style),
+                    Paragraph(_safe_text(d_pattern or "N/A"), table_cell_style),
+                ],
+            ],
+            colWidths=[1.25 * inch, 2.35 * inch, 1.45 * inch, 2.15 * inch],
+        )
+        decision_meta.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (0, -1), colors.HexColor("#F1F5F9")),
+                    ("BACKGROUND", (2, 0), (2, -1), colors.HexColor("#F1F5F9")),
+                    ("BACKGROUND", (1, 0), (1, 0), urg_color),
+                    ("BACKGROUND", (3, 0), (3, 0), d_status_color),
+                    ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                    ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                    ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                ]
+            )
+        )
+        elements.append(decision_meta)
+        elements.append(Spacer(1, 6))
+
+        if d_urg == URGENCY_VERIFY_TELEMETRY or not d_trusted:
+            vt_msg = (
+                "<b>VERIFY TELEMETRY FIRST:</b> Deterministic decision rules paused maintenance "
+                "clearance until raw telemetry reliability, channel coverage, or historical continuity "
+                "is verified. Do not treat this motor as healthy or cleared for operation."
+                if d_urg == URGENCY_VERIFY_TELEMETRY
+                else "<b>UNTRUSTED TELEMETRY DECISION:</b> Telemetry analysis is marked UNTRUSTED; "
+                "verify sensor integrity before acting on this status."
+            )
+            vt_box = Table([[Paragraph(vt_msg, body_style)]], colWidths=[7.2 * inch])
+            vt_box.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FEF2F2")),
+                        ("BOX", (0, 0), (-1, -1), 1.0, colors.HexColor("#EF4444")),
+                        ("TOPPADDING", (0, 0), (-1, -1), 7),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                    ]
+                )
+            )
+            elements.append(vt_box)
+            elements.append(Spacer(1, 6))
+
+        elements.append(
+            Paragraph(
+                f"<b>Deterministic Decision Explanation:</b> {_safe_text(norm_decision['deterministic_summary'])}",
+                body_style,
+            )
+        )
+        if norm_decision["reasoning"]:
+            elements.append(Paragraph("<b>Decision Reasoning:</b>", body_style))
+            for reason_item in norm_decision["reasoning"]:
+                elements.append(Paragraph(f"&bull; {_safe_text(reason_item)}", body_style))
+
+        elements.append(Paragraph("<b>Supporting Evidence:</b>", body_style))
+        if norm_decision["evidence"]:
+            for ev_item in norm_decision["evidence"]:
+                elements.append(Paragraph(f"&bull; {_safe_text(ev_item)}", body_style))
+        else:
+            elements.append(
+                Paragraph("No supporting evidence items supplied.", body_style)
+            )
+
+        if norm_decision["conflicting_evidence"]:
+            elements.append(Paragraph("<b>Conflicting Evidence / Uncertainty:</b>", body_style))
+            for conf_item in norm_decision["conflicting_evidence"]:
+                elements.append(Paragraph(f"&bull; {_safe_text(conf_item)}", body_style))
+
+        elements.append(Paragraph("<b>Inspection Checklist:</b>", body_style))
+        if norm_decision["inspection_checklist"]:
+            chk_rows = [
+                [
+                    Paragraph("<b>Priority</b>", table_cell_style),
+                    Paragraph("<b>Category</b>", table_cell_style),
+                    Paragraph("<b>Inspection Check</b>", table_cell_style),
+                    Paragraph("<b>Trigger Reason</b>", table_cell_style),
+                ]
+            ]
+            for step in norm_decision["inspection_checklist"]:
+                chk_rows.append(
+                    [
+                        Paragraph(_safe_text(step["priority"]), table_cell_style),
+                        Paragraph(_safe_text(step["category"]), table_cell_style),
+                        Paragraph(_safe_text(step["check"]), table_cell_style),
+                        Paragraph(_safe_text(step["trigger_reason"]), table_cell_style),
+                    ]
+                )
+            chk_table = Table(
+                chk_rows,
+                colWidths=[1.1 * inch, 1.35 * inch, 2.75 * inch, 2.0 * inch],
+            )
+            chk_table.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#E2E8F0")),
+                        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor("#F8FAFC")]),
+                        ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                        ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                        ("TOPPADDING", (0, 0), (-1, -1), 5),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
+                    ]
+                )
+            )
+            elements.append(chk_table)
+        else:
+            elements.append(
+                Paragraph("No inspection checklist steps supplied.", body_style)
+            )
+    else:
+        unavailable_msg = (
+            "<b>Deterministic decision details unavailable &mdash; no authoritative "
+            "maintenance decision or maintenance clearance is being asserted.</b>"
+        )
+        if decision_supplied:
+            unavailable_msg += (
+                " Supplied decision payload failed structural or consistency validation; "
+                "manual engineering verification is required."
+            )
+        else:
+            unavailable_msg += (
+                " Authoritative decision object was not supplied by caller."
+            )
+        unavail_box = Table([[Paragraph(unavailable_msg, body_style)]], colWidths=[7.2 * inch])
+        unavail_box.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#FEF2F2" if decision_supplied else "#FFFBEB")),
+                    ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#EF4444" if decision_supplied else "#F59E0B")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 7),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 7),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                ]
+            )
+        )
+        elements.append(unavail_box)
+
     # 2. Sensor Summary & Historical Statistics Table
     elements.append(Paragraph("Sensor Telemetry & Historical Statistics", section_style))
     sensor_rows = [
@@ -470,22 +894,71 @@ def generate_motor_report_pdf(
         for cause in baseline["possible_causes_to_investigate"]:
             elements.append(Paragraph(f"&bull; {_safe_text(cause)}", body_style))
 
-    # 4. Maintenance Explanation (Gemini when cached, otherwise clearly labeled rule-based)
-    has_gemini = (
-        active_explanation.get("source") == "gemini"
-        and bool(str(active_explanation.get("ai_explanation") or "").strip())
+    # 4. Maintenance Explanation (strictly separated advisory Gemini narrative vs deterministic fallback)
+    raw_ai_text = (
+        explanation_payload.get("ai_explanation")
+        if isinstance(explanation_payload, dict)
+        and explanation_payload.get("source") == "gemini"
+        else None
     )
-    if has_gemini:
-        model_label = active_explanation.get("model") or "Gemini"
-        elements.append(
-            Paragraph(
-                f"Gemini AI Maintenance Explanation ({_safe_text(model_label)})",
-                section_style,
+    clean_ai_text = (
+        _clean_pdf_text(raw_ai_text).strip()
+        if isinstance(raw_ai_text, str) and _clean_pdf_text(raw_ai_text).strip()
+        else ""
+    )
+    quality_untrusted = isinstance(effective_quality, dict) and not effective_quality.get(
+        "is_analysis_trusted", True
+    )
+    analysis_trusted_flag = motor_analysis.get("is_analysis_trusted") is not False
+    allow_gemini_narrative = (
+        norm_decision is not None
+        and norm_decision["is_analysis_trusted"] is True
+        and norm_decision["urgency"] != URGENCY_VERIFY_TELEMETRY
+        and not quality_untrusted
+        and analysis_trusted_flag
+        and bool(clean_ai_text)
+    )
+
+    if allow_gemini_narrative:
+        raw_model_label = explanation_payload.get("model")
+        model_label = (
+            _clean_pdf_text(raw_model_label).strip()
+            if isinstance(raw_model_label, str) and _clean_pdf_text(raw_model_label).strip()
+            else "Gemini"
+        )
+        elements.append(Paragraph("AI Narrative — Advisory Only", section_style))
+        advisory_rows = [
+            [
+                Paragraph(
+                    f"<b>Source:</b> Gemini AI Maintenance Explanation (Model: {_safe_text(model_label)})",
+                    table_cell_style,
+                )
+            ],
+            [Paragraph(_safe_text(clean_ai_text), body_style)],
+            [
+                Paragraph(
+                    "<i>Advisory summary generated by Gemini from the deterministic Python "
+                    "decision. Gemini does not determine urgency, maintenance status, "
+                    "telemetry trust, or recommended actions.</i>",
+                    disclaimer_style,
+                )
+            ],
+        ]
+        advisory_box = Table(advisory_rows, colWidths=[7.2 * inch])
+        advisory_box.setStyle(
+            TableStyle(
+                [
+                    ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#EFF6FF")),
+                    ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#3B82F6")),
+                    ("TOPPADDING", (0, 0), (-1, -1), 6),
+                    ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                    ("LEFTPADDING", (0, 0), (-1, -1), 10),
+                    ("RIGHTPADDING", (0, 0), (-1, -1), 10),
+                ]
             )
         )
-        elements.append(
-            Paragraph(_safe_text(active_explanation.get("ai_explanation")), body_style)
-        )
+        elements.append(advisory_box)
+        elements.append(Spacer(1, 6))
     else:
         elements.append(
             Paragraph(
@@ -493,35 +966,64 @@ def generate_motor_report_pdf(
                 section_style,
             )
         )
-        if active_explanation.get("error"):
+        if isinstance(explanation_payload, dict) and explanation_payload.get("source") == "gemini":
             elements.append(
                 Paragraph(
-                    f"<i>Note: {_safe_text(active_explanation.get('error'))}</i>",
+                    "<i>Note: Cached Gemini narrative was suppressed because an authoritative, "
+                    "trusted deterministic decision (non-verification urgency) is required.</i>",
                     body_style,
                 )
             )
-        elements.append(
-            Paragraph(
-                _safe_text(
-                    "Summary based on deterministic threshold checks: "
-                    + " ".join(baseline["findings"])
-                ),
-                body_style,
+        elif (
+            isinstance(explanation_payload, dict)
+            and isinstance(explanation_payload.get("error"), str)
+            and _clean_pdf_text(explanation_payload.get("error")).strip()
+        ):
+            elements.append(
+                Paragraph(
+                    f"<i>Note: {_safe_text(explanation_payload.get('error'))}</i>",
+                    body_style,
+                )
             )
+        summary_fallback = (
+            norm_decision["deterministic_summary"]
+            if norm_decision is not None
+            else "Summary based on deterministic threshold checks: " + " ".join(baseline["findings"])
         )
+        elements.append(Paragraph(_safe_text(summary_fallback), body_style))
 
     # 5. Recommended Maintenance Action
     elements.append(Paragraph("Recommended Maintenance Action", section_style))
-    action_text = baseline["recommended_action"]
-    action_bg = "#ECFDF5"
-    action_border = "#10B981"
-    if isinstance(effective_quality, dict) and not effective_quality.get("is_analysis_trusted", True):
+    if norm_decision is not None:
+        action_text = norm_decision["recommended_action"]
+        if norm_decision["urgency"] == URGENCY_VERIFY_TELEMETRY or not norm_decision["is_analysis_trusted"] or quality_untrusted:
+            action_bg = "#FEF2F2"
+            action_border = "#EF4444"
+        elif norm_decision["urgency"] in (URGENCY_URGENT_REVIEW, URGENCY_PRIORITY_INSPECTION):
+            action_bg = "#FFFBEB"
+            action_border = "#F59E0B"
+        else:
+            action_bg = "#ECFDF5"
+            action_border = "#10B981"
+    elif decision_supplied:
         action_text = (
-            f"UNTRUSTED TELEMETRY — Verify sensor integrity and raw readings before acting "
-            f"on raw status '{overall_status}'. {effective_quality.get('trust_summary', '')}".strip()
+            "Deterministic decision details unavailable — no authoritative maintenance "
+            "decision or maintenance clearance is being asserted. Verify raw telemetry "
+            "and regenerate the deterministic decision before taking action."
         )
         action_bg = "#FEF2F2"
         action_border = "#EF4444"
+    else:
+        action_text = baseline["recommended_action"]
+        action_bg = "#ECFDF5"
+        action_border = "#10B981"
+        if quality_untrusted:
+            action_text = (
+                f"UNTRUSTED TELEMETRY — Verify sensor integrity and raw readings before acting "
+                f"on raw status '{overall_status}'. {effective_quality.get('trust_summary', '')}".strip()
+            )
+            action_bg = "#FEF2F2"
+            action_border = "#EF4444"
     action_box = Table(
         [[Paragraph(f"<b>{_safe_text(action_text)}</b>", body_style)]],
         colWidths=[7.2 * inch],
@@ -539,6 +1041,14 @@ def generate_motor_report_pdf(
         )
     )
     elements.append(action_box)
+    if norm_decision is None and not decision_supplied:
+        elements.append(
+            Paragraph(
+                "<i>Note: Legacy single-point telemetry guidance shown above "
+                "(authoritative maintenance decision object was not supplied).</i>",
+                body_style,
+            )
+        )
     elements.append(Spacer(1, 10))
 
     # 6. Simulated Data & Non-Validated Diagnosis Disclaimer

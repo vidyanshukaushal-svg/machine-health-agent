@@ -309,7 +309,13 @@ class TestReportGenerator(unittest.TestCase):
             self.assertIn(b"simulated demonstration data", pdf_bytes)
 
     def test_pdf_includes_gemini_explanation_when_available(self):
+        from src.maintenance_decision import build_maintenance_decision
+
         analysis = self._make_sample_analysis("Motor_02", "Critical")
+        decision = build_maintenance_decision(
+            analysis,
+            history={"motor_id": "Motor_02", "reading_count": 5},
+        )
         gemini_payload = {
             "motor_name": "Motor_02",
             "overall_status": "Critical",
@@ -317,7 +323,11 @@ class TestReportGenerator(unittest.TestCase):
             "model": "gemini-3.5-flash-lite",
             "ai_explanation": "Simulated temperature and vibration exceeded prior averages.",
         }
-        pdf_bytes = generate_motor_report_pdf(analysis, explanation_payload=gemini_payload)
+        pdf_bytes = generate_motor_report_pdf(
+            analysis,
+            explanation_payload=gemini_payload,
+            maintenance_decision=decision,
+        )
         self.assertTrue(pdf_bytes.startswith(b"%PDF-"))
         self.assertIn(b"Gemini AI Maintenance Explanation", pdf_bytes)
         self.assertIn(b"Simulated temperature and vibration exceeded prior averages.", pdf_bytes)
@@ -2283,6 +2293,7 @@ class TestUnifiedDatasetFlow(unittest.TestCase):
             generated_at=None,
             data_quality=None,
             dataset_label=DEFAULT_DATASET_LABEL,
+            maintenance_decision=None,
         ):
             captured_motor_labels.append(dataset_label)
             return orig_motor_pdf(
@@ -2293,6 +2304,7 @@ class TestUnifiedDatasetFlow(unittest.TestCase):
                 generated_at=generated_at,
                 data_quality=data_quality,
                 dataset_label=dataset_label,
+                maintenance_decision=maintenance_decision,
             )
 
         dummy_secret = "DUMMY_UNIFIED_FLOW_SECRET"
@@ -3056,6 +3068,13 @@ class TestDashboardPerformanceOptimization(unittest.TestCase):
             fleet_dl_rev = dash_mod.build_fleet_pdf_download_fn(
                 f_data_rev, b_rev["dataset_label"], b_rev["dataset_signature"]
             )
+            # Motor PDF caching + AI update invalidation
+            from src.maintenance_decision import build_maintenance_decision
+
+            u_pdf_decision = build_maintenance_decision(
+                b_raw["motor_analyses"]["U_PDF"],
+                history={"motor_id": "U_PDF", "reading_count": 3},
+            )
             motor_dl_raw = dash_mod.build_motor_pdf_download_fn(
                 "U_PDF",
                 b_raw["motor_analyses"]["U_PDF"],
@@ -3064,6 +3083,7 @@ class TestDashboardPerformanceOptimization(unittest.TestCase):
                 None,
                 b_raw["dataset_label"],
                 b_raw["dataset_signature"],
+                maintenance_decision=u_pdf_decision,
             )
             audit_dl = dash_mod.build_audit_pdf_download_fn(
                 audit_data,
@@ -3106,6 +3126,7 @@ class TestDashboardPerformanceOptimization(unittest.TestCase):
                 {"source": "gemini", "model": "gemini-test", "ai_explanation": "Fresh AI text."},
                 b_raw["dataset_label"],
                 b_raw["dataset_signature"],
+                maintenance_decision=u_pdf_decision,
             )
             m_pdf_ai = motor_dl_ai()
             self.assertEqual(spy_motor.call_count, 2)
