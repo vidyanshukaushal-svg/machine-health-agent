@@ -54,7 +54,12 @@ from src.logging_config import (
 
 configure_logging()
 logger = get_logger("dashboard")
-from src.historical_monitoring import analyze_motor_history, analyze_motor_trend_dynamics
+from src.historical_monitoring import (
+    analyze_motor_history,
+    analyze_motor_persistence,
+    analyze_motor_trend_dynamics,
+    assess_persistence_from_history,
+)
 from src.maintenance_explainer import generate_maintenance_explanation
 from src.maintenance_priority import rank_fleet_priorities
 from src.motor_analysis import analyze_motor
@@ -114,6 +119,11 @@ TREND_BADGE_COLOR = {
     "Improving": "green",
     "Stable": "blue",
     "Insufficient Data": "gray",
+}
+
+PERSISTENCE_BADGE_COLOR = {
+    "Persistent Warning": "red",
+    "No Persistent Warning": "gray",
 }
 
 PRIORITY_BADGE_COLOR = {
@@ -1771,10 +1781,28 @@ def render_motor_analytics_section(bundle):
                 exc_type=type(exc).__name__,
             )
             trend_dynamics = None
+        if not history_failed and history_data is not None:
+            try:
+                persistence_data = analyze_motor_persistence(
+                    analytics_df, selected_motor, history=history_data
+                )
+            except Exception as exc:
+                log_safe_event(
+                    logger,
+                    logging.ERROR,
+                    "dashboard_section_error",
+                    section="motor_persistence",
+                    motor_id=sanitize_log_text(selected_motor, max_len=64),
+                    exc_type=type(exc).__name__,
+                )
+                persistence_data = None
+        else:
+            persistence_data = None
         motor_detail = {
             "sensor_metrics": sensor_metrics,
             "history": history_data,
             "trend_dynamics": trend_dynamics,
+            "persistence": persistence_data,
         }
         if isinstance(motor_detail_cache, dict) and not history_failed and sensor_metrics:
             if len(motor_detail_cache) >= 32:
@@ -1856,6 +1884,7 @@ def render_motor_analytics_section(bundle):
                 selected_motor,
                 history=motor_detail["history"],
                 trend_dynamics=motor_detail.get("trend_dynamics"),
+                persistence=motor_detail.get("persistence"),
             )
         except Exception as exc:
             log_safe_event(
@@ -1888,8 +1917,14 @@ def render_motor_analytics_section(bundle):
         st.error("Unable to display the sensor readings table.")
 
 
-def render_historical_monitoring_section(df, selected_motor, history=None, trend_dynamics=None):
-    """Render deterministic trend indicators, anomaly counts, and event timeline."""
+def render_historical_monitoring_section(
+    df,
+    selected_motor,
+    history=None,
+    trend_dynamics=None,
+    persistence=None,
+):
+    """Render deterministic trend indicators, anomaly counts, persistence, and timeline."""
     st.subheader("Historical Monitoring & Anomaly Timeline")
     st.caption(
         "Historical anomaly demonstrations based on expanding simulated baselines "
@@ -1902,11 +1937,29 @@ def render_historical_monitoring_section(df, selected_motor, history=None, trend
         if isinstance(trend_dynamics, dict)
         else analyze_motor_trend_dynamics(df, selected_motor)
     )
+    if persistence is None and isinstance(history, dict):
+        try:
+            persistence = assess_persistence_from_history(history)
+        except Exception as exc:
+            log_safe_event(
+                logger,
+                logging.ERROR,
+                "dashboard_section_error",
+                section="motor_persistence_render",
+                motor_id=sanitize_log_text(selected_motor, max_len=64),
+                exc_type=type(exc).__name__,
+            )
+            persistence = None
     counts = history["anomaly_counts_by_sensor"]
     trends = history["sensor_trends"]
     channel_dynamics = (
         trend_dynamics.get("channel_dynamics", {})
         if isinstance(trend_dynamics, dict)
+        else {}
+    )
+    sensor_persistence_map = (
+        persistence.get("sensor_persistence", {})
+        if isinstance(persistence, dict)
         else {}
     )
     timeline = history["timeline"]
@@ -1917,6 +1970,51 @@ def render_historical_monitoring_section(df, selected_motor, history=None, trend
     c2.metric("Temperature Anomalies", counts.get("temperature", 0))
     c3.metric("Vibration Anomalies", counts.get("vibration", 0))
     c4.metric("RPM Anomalies", counts.get("rpm", 0))
+
+    # Motor-level Anomaly Persistence Summary
+    if isinstance(persistence, dict):
+        overall_p = persistence.get("overall_persistence_status", "No Persistent Warning")
+        p_color = PERSISTENCE_BADGE_COLOR.get(overall_p, "gray")
+        req_count = persistence.get("required_count", 3)
+        persistent_sensors = persistence.get("persistent_sensors") or []
+        with st.container(border=True):
+            p_hdr, p_badge_col = st.columns([3, 1])
+            p_hdr.markdown("#### Anomaly Persistence Summary")
+            with p_badge_col:
+                st.badge(overall_p, color=p_color)
+
+            if persistence.get("has_persistent_warning"):
+                sensor_list_str = ", ".join(s.capitalize() for s in persistent_sensors)
+                st.caption(
+                    f"Sustained consecutive anomalies (>= {req_count} consecutive abnormal readings) "
+                    f"detected on: {sensor_list_str} (distinct from isolated sudden spikes)."
+                )
+                reset_sensors = [
+                    s.capitalize()
+                    for s in persistent_sensors
+                    if isinstance(sensor_persistence_map.get(s), dict)
+                    and (
+                        sensor_persistence_map[s].get("current_consecutive_anomalies", 0) == 0
+                        or sensor_persistence_map[s].get("current_consecutive_anomalies", 0)
+                        < sensor_persistence_map[s].get("max_consecutive_anomalies", 0)
+                    )
+                ]
+                if reset_sensors:
+                    st.caption(
+                        f"Earlier persistent streak reset on {', '.join(reset_sensors)} after a "
+                        "normal, missing, or invalid reading."
+                    )
+            elif history.get("total_anomalies", 0) > 0:
+                st.caption(
+                    f"Sudden or short-run anomalies only: no single sensor reached {req_count} "
+                    "consecutive abnormal readings. No Persistent Warning is neutral and does not "
+                    "indicate healthy equipment."
+                )
+            else:
+                st.caption(
+                    f"No anomaly events recorded; no consecutive persistence streak observed "
+                    f"(threshold: {req_count} consecutive abnormal readings per sensor)."
+                )
 
     # Sensor-specific trend indicators
     st.markdown("#### Sensor Condition Trends")
@@ -1935,6 +2033,11 @@ def render_historical_monitoring_section(df, selected_motor, history=None, trend
         earlier_avg = trend_info.get("earlier_avg")
         recent_avg = trend_info.get("recent_avg")
         dyn_info = channel_dynamics.get(sensor_key, {}) if isinstance(channel_dynamics, dict) else {}
+        pers_info = (
+            sensor_persistence_map.get(sensor_key, {})
+            if isinstance(sensor_persistence_map, dict)
+            else {}
+        )
 
         with col:
             with st.container(border=True):
@@ -1974,6 +2077,30 @@ def render_historical_monitoring_section(df, selected_motor, history=None, trend
                         elif max_abs != abs(max_pos):
                             jump_parts.append(f"Max Abs Step: {max_abs:.2f} {unit}")
                         st.caption(" | ".join(jump_parts))
+
+                if isinstance(pers_info, dict) and pers_info:
+                    s_pers_status = pers_info.get("status", "No Persistent Warning")
+                    s_pers_color = PERSISTENCE_BADGE_COLOR.get(s_pers_status, "gray")
+                    curr_streak = pers_info.get("current_consecutive_anomalies", 0)
+                    max_streak = pers_info.get("max_consecutive_anomalies", 0)
+                    req_n = pers_info.get("required_count", 3)
+
+                    st.badge(f"Persistence: {s_pers_status}", color=s_pers_color)
+                    st.caption(
+                        f"Consecutive Streak: {curr_streak} current | {max_streak} max (threshold {req_n})"
+                    )
+                    if pers_info.get("is_persistent") and curr_streak == 0:
+                        st.caption(
+                            "Historical persistent streak reset after a later non-anomaly or missing/invalid reading."
+                        )
+                    elif pers_info.get("is_persistent") and curr_streak < max_streak:
+                        st.caption(
+                            f"Earlier persistent streak (max {max_streak}) reset before current {curr_streak}-reading run."
+                        )
+                    elif not pers_info.get("is_persistent") and max_streak > 0:
+                        st.caption(
+                            "Short-run / sudden anomaly below persistence threshold (resets on non-anomaly)."
+                        )
 
     # Chronological anomaly event table
     st.markdown("#### Chronological Anomaly Timeline")
