@@ -40,6 +40,7 @@ from src.data_quality import (
 from src.gemini_explainer import (
     GeminiClientManager,
     create_gemini_guard_state,
+    generate_gemini_decision_explanation,
     generate_gemini_explanation,
     generate_gemini_fleet_summary,
     get_gemini_guard_status,
@@ -59,6 +60,15 @@ from src.historical_monitoring import (
     analyze_motor_persistence,
     analyze_motor_trend_dynamics,
     assess_persistence_from_history,
+)
+from src.maintenance_decision import (
+    URGENCY_ELEVATED_WATCHLIST,
+    URGENCY_LEVEL_ORDER,
+    URGENCY_PRIORITY_INSPECTION,
+    URGENCY_ROUTINE_MONITORING,
+    URGENCY_URGENT_REVIEW,
+    URGENCY_VERIFY_TELEMETRY,
+    build_maintenance_decision,
 )
 from src.maintenance_explainer import generate_maintenance_explanation
 from src.maintenance_priority import rank_fleet_priorities
@@ -139,6 +149,14 @@ QUALITY_BADGE_COLOR = {
     "Poor": "red",
     "Insufficient Data": "gray",
     "Attention Needed": "orange",
+}
+
+URGENCY_BADGE_COLOR = {
+    URGENCY_VERIFY_TELEMETRY: "red",
+    URGENCY_URGENT_REVIEW: "red",
+    URGENCY_PRIORITY_INSPECTION: "orange",
+    URGENCY_ELEVATED_WATCHLIST: "blue",
+    URGENCY_ROUTINE_MONITORING: "green",
 }
 
 
@@ -1460,11 +1478,12 @@ def render_ai_insights_section(
     latest_ts,
     dataset_signature,
     source_id,
+    decision=None,
 ):
-    """Render deterministic baseline insights and on-demand cached Gemini AI insights."""
+    """Render deterministic baseline insights and on-demand cached advisory Gemini explanation."""
     st.subheader("AI Maintenance Insights")
     st.caption(
-        "Deterministic findings load immediately; Gemini AI synthesis runs only when you click the button."
+        "Deterministic Python rules govern urgency, status, and actions; Gemini provides an optional advisory explanation only when you click the button."
     )
 
     # Always compute deterministic rule-based explanation first (zero API calls)
@@ -1473,20 +1492,35 @@ def render_ai_insights_section(
     cache_key = f"motor::{dataset_signature}::{selected_motor}"
     cached_ai = lru_cache_get(cache, cache_key)
 
+    decision_valid = _is_valid_decision_payload(decision)
+    is_decision_trusted = bool(decision.get("is_analysis_trusted")) if decision_valid else False
+    is_verify_telemetry = (
+        decision.get("urgency") == URGENCY_VERIFY_TELEMETRY
+        if decision_valid
+        else False
+    )
+    ai_eligible = decision_valid and is_decision_trusted and not is_verify_telemetry
+
     guard_state = _get_gemini_guard_state()
     guard_status = get_gemini_guard_status(guard_state)
     client_manager = _get_gemini_client_manager()
 
     with st.container(border=True):
-        # Status header badge showing whether output is Rule-Based or Gemini AI
+        # Status header badge showing whether output is Rule-Based or Gemini Advisory AI
         badge_col, action_col = st.columns([3, 2])
         with badge_col:
-            if cached_ai and cached_ai.get("source") == "gemini":
-                st.badge("Gemini AI", color="blue")
-                st.caption(f"Model: {cached_ai.get('model')} | Status remains {motor_analysis['overall_status']}")
+            if ai_eligible and cached_ai and cached_ai.get("source") == "gemini":
+                st.badge("Gemini AI — Advisory", color="blue")
+                st.caption(
+                    f"Model: {cached_ai.get('model')} | Authoritative Urgency: {decision['urgency']} · Status: {decision['overall_status']}"
+                )
             elif cached_ai and cached_ai.get("source") == "fallback":
                 st.badge("Rule-Based Fallback", color="orange")
-                st.caption(f"Status remains {motor_analysis['overall_status']}")
+                st.caption(
+                    f"Urgency: {decision['urgency']} · Status: {decision['overall_status']}"
+                    if decision_valid
+                    else f"Status remains {motor_analysis['overall_status']}"
+                )
             else:
                 st.badge("Rule-Based Baseline", color="green")
                 st.caption("Deterministic assessment (no AI call made yet)")
@@ -1502,22 +1536,41 @@ def render_ai_insights_section(
                 button_label,
                 key=f"ai_btn_{source_id}_{selected_motor}",
                 type=button_type,
-                disabled=(not guard_status["allowed"]),
+                disabled=(not guard_status["allowed"] or not ai_eligible),
             )
+
+        if not ai_eligible:
+            if not decision_valid:
+                st.caption(
+                    "Gemini explanation is disabled because a valid deterministic maintenance decision is unavailable."
+                )
+            elif is_verify_telemetry:
+                st.caption(
+                    "Gemini explanation is disabled for 'Verify Telemetry First' decisions until telemetry verification is completed."
+                )
+            else:
+                st.caption(
+                    "Gemini explanation is disabled because telemetry analysis is marked UNTRUSTED."
+                )
 
         _render_gemini_guard_banner(guard_status)
 
-        if generate_clicked:
+        if generate_clicked and ai_eligible:
             try:
-                channel_metrics = summarize_motor_metrics(selected_df)
-                with st.spinner(f"Generating Gemini maintenance insight for {selected_motor}..."):
-                    ai_result = generate_gemini_explanation(
-                        motor_analysis,
-                        sensor_metrics=channel_metrics,
-                        data_quality=motor_analysis.get("data_quality"),
+                with st.spinner(f"Generating Gemini maintenance briefing for {selected_motor}..."):
+                    ai_result = generate_gemini_decision_explanation(
+                        decision,
                         guard_state=guard_state,
                         client_manager=client_manager,
                     )
+                if not isinstance(ai_result, dict) or not ai_result.get("source"):
+                    ai_result = {
+                        "source": "fallback",
+                        "model": None,
+                        "ai_explanation": None,
+                        "error": "Gemini returned an invalid explanation payload; showing deterministic rule-based explanation.",
+                        "blocked_by_guard": False,
+                    }
                 if not (
                     ai_result.get("blocked_by_guard")
                     and isinstance(cached_ai, dict)
@@ -1559,29 +1612,36 @@ def render_ai_insights_section(
             )
 
         # Show non-fatal fallback notice if Gemini failed
-        if active_result and active_result.get("source") == "fallback" and active_result.get("error"):
+        if isinstance(active_result, dict) and active_result.get("source") == "fallback" and active_result.get("error"):
             st.warning(
                 f"Gemini is currently unavailable ({sanitize_log_text(active_result['error'], max_len=160)}). "
                 "Showing deterministic rule-based explanation."
             )
 
-        # Show Gemini narrative when available
-        if active_result and active_result.get("source") == "gemini" and active_result.get("ai_explanation"):
-            st.markdown("#### AI Explanation")
-            st.info(active_result["ai_explanation"])
-
-        # Always show deterministic findings, possible causes, recommendation, and disclaimer
-        display_findings = (
-            active_result.get("findings", baseline["findings"])
-            if isinstance(active_result, dict)
-            else baseline["findings"]
+        # Show Gemini narrative ONLY in a clearly separated advisory block (never authoritative)
+        ai_narrative = (
+            active_result.get("ai_explanation")
+            if ai_eligible
+            and isinstance(active_result, dict)
+            and active_result.get("source") == "gemini"
+            else None
         )
+        if isinstance(ai_narrative, str) and ai_narrative.strip():
+            st.markdown("#### AI Narrative — Advisory Only")
+            st.caption(
+                "Advisory summary generated by Gemini from the deterministic Python decision above. "
+                "Gemini does not determine urgency, maintenance status, trust, or recommended actions."
+            )
+            st.info(ai_narrative.strip())
+
+        # Always keep deterministic findings, possible causes, authoritative action, and disclaimer visible
+        display_findings = baseline["findings"]
         display_action = (
-            active_result.get("recommended_action", baseline["recommended_action"])
-            if isinstance(active_result, dict)
+            decision["recommended_action"].strip()
+            if decision_valid
             else baseline["recommended_action"]
         )
-        if not isinstance(active_result, dict) and motor_analysis.get("is_analysis_trusted") is False:
+        if not decision_valid and motor_analysis.get("is_analysis_trusted") is False:
             display_action = (
                 f"UNTRUSTED TELEMETRY — Verify sensor integrity before acting on raw status "
                 f"'{motor_analysis['overall_status']}'."
@@ -1598,7 +1658,7 @@ def render_ai_insights_section(
 
         st.divider()
         st.markdown(f"**Recommended Action:** {display_action}")
-        st.caption(baseline["disclaimer"])
+        st.caption(decision["disclaimer"].strip() if decision_valid else baseline["disclaimer"])
 
 
 def render_motor_data_quality_panel(selected_motor, motor_quality):
@@ -1642,6 +1702,232 @@ def render_motor_data_quality_panel(selected_motor, motor_quality):
                 f"Freshness check status: {motor_quality.get('freshness_check_status')} | "
                 f"{motor_quality.get('settings_disclaimer')}"
             )
+
+
+def _find_motor_priority_info(priority_queue, motor_id):
+    """Return matching priority entry for motor_id from fleet priority_queue, or None."""
+    if not isinstance(priority_queue, list):
+        return None
+    for item in priority_queue:
+        if isinstance(item, dict) and item.get("motor_id") == motor_id:
+            return item
+    return None
+
+
+def _build_motor_decision_for_detail(
+    selected_analysis,
+    history_data,
+    trend_dynamics,
+    persistence_data,
+    sensor_metrics,
+    priority_info,
+    history_failed=False,
+):
+    """Build deterministic maintenance decision for motor detail without calling Gemini."""
+    decision = build_maintenance_decision(
+        motor_analysis=selected_analysis,
+        history=history_data,
+        trend_dynamics=trend_dynamics,
+        persistence=persistence_data,
+        sensor_metrics=sensor_metrics,
+        priority_info=priority_info,
+        data_quality=(
+            selected_analysis.get("data_quality")
+            if isinstance(selected_analysis, dict)
+            else None
+        ),
+    )
+    if (history_failed or history_data is None) and isinstance(decision, dict):
+        if decision.get("urgency") != URGENCY_VERIFY_TELEMETRY:
+            decision["urgency"] = URGENCY_VERIFY_TELEMETRY
+            decision["urgency_level"] = URGENCY_LEVEL_ORDER[URGENCY_VERIFY_TELEMETRY]
+            decision["detected_pattern"] = "historical_monitoring_unavailable"
+            decision["recommended_action"] = (
+                "Verify raw sensor telemetry, historical continuity, wiring, missing channels, "
+                "reading counts, and zero-baseline records before making maintenance decisions."
+            )
+            reason_note = (
+                f"Urgency defaulted conservatively to '{URGENCY_VERIFY_TELEMETRY}' because "
+                "historical monitoring was unavailable during analysis; no healthy baseline is assumed."
+            )
+            decision["reasoning"] = [reason_note] + list(decision.get("reasoning") or [])
+            decision["evidence"] = list(decision.get("evidence") or []) + [
+                "Historical monitoring computation failed; baseline history and persistence could not be verified."
+            ]
+            decision["conflicting_evidence"] = list(
+                decision.get("conflicting_evidence") or []
+            ) + [
+                "Historical monitoring failed during dashboard render; active status alone does not replace historical verification."
+            ]
+            checklist = list(decision.get("inspection_checklist") or [])
+            if not any(
+                isinstance(step, dict) and step.get("category") == "Telemetry Verification"
+                for step in checklist
+            ):
+                checklist.insert(
+                    0,
+                    {
+                        "category": "Telemetry Verification",
+                        "priority": "Required First",
+                        "check": (
+                            "Verify historical telemetry records and timestamps before acting on "
+                            "single-point motor status."
+                        ),
+                        "trigger_reason": "Historical monitoring failed or returned unavailable.",
+                    },
+                )
+            decision["inspection_checklist"] = checklist
+            decision["deterministic_summary"] = (
+                f"{decision['motor_id']} is classified as '{URGENCY_VERIFY_TELEMETRY}' "
+                f"(observed overall status: {decision['overall_status']}; "
+                f"persistence: {decision['persistence_status']}; "
+                f"pattern: {decision['detected_pattern']}). {reason_note} "
+                f"{decision['recommended_action']}"
+            )
+    return decision
+
+
+def _is_valid_decision_payload(decision):
+    """Return True when decision dict matches required build_maintenance_decision() fields."""
+    if not isinstance(decision, dict) or not decision:
+        return False
+    for key in (
+        "motor_id",
+        "overall_status",
+        "urgency",
+        "recommended_action",
+        "deterministic_summary",
+        "disclaimer",
+    ):
+        val = decision.get(key)
+        if not isinstance(val, str) or not val.strip():
+            return False
+    urgency = decision["urgency"].strip()
+    if urgency not in URGENCY_LEVEL_ORDER:
+        return False
+    urgency_level = decision.get("urgency_level")
+    if (
+        isinstance(urgency_level, bool)
+        or not isinstance(urgency_level, int)
+        or urgency_level != URGENCY_LEVEL_ORDER[urgency]
+    ):
+        return False
+    if not isinstance(decision.get("is_analysis_trusted"), bool):
+        return False
+    for list_key in ("evidence", "reasoning", "conflicting_evidence", "inspection_checklist"):
+        if not isinstance(decision.get(list_key), list):
+            return False
+    return True
+
+
+def render_maintenance_decision_card(selected_motor, decision):
+    """Render the authoritative Python-generated deterministic maintenance decision card."""
+    st.subheader("Maintenance Decision")
+    st.caption(
+        "Authoritative maintenance decision generated deterministically by Python rules "
+        "(computed without Gemini)."
+    )
+
+    if not _is_valid_decision_payload(decision):
+        with st.container(border=True):
+            st.error(
+                f"Deterministic maintenance decision is unavailable or invalid for {selected_motor}. "
+                "Verify raw telemetry and Data Quality findings manually; no healthy status or "
+                "maintenance clearance is assumed."
+            )
+        return
+
+    overall_status = decision["overall_status"].strip()
+    urgency = decision["urgency"].strip()
+    urgency_level = decision["urgency_level"]
+    is_trusted = decision["is_analysis_trusted"]
+    q_score = decision.get("data_quality_score")
+    q_cat = decision.get("data_quality_category")
+    persistence_status = decision.get("persistence_status")
+    persistent_sensors = [
+        str(s).strip()
+        for s in (decision.get("persistent_sensors") or [])
+        if isinstance(s, str) and s.strip()
+    ]
+    detected_pattern = decision.get("detected_pattern")
+    recommended_action = decision["recommended_action"].strip()
+    deterministic_summary = decision["deterministic_summary"].strip()
+    evidence = [e for e in decision["evidence"] if isinstance(e, str) and e.strip()]
+    reasoning = [r for r in decision["reasoning"] if isinstance(r, str) and r.strip()]
+    conflicting_evidence = [
+        c for c in decision["conflicting_evidence"] if isinstance(c, str) and c.strip()
+    ]
+    checklist = [s for s in decision["inspection_checklist"] if isinstance(s, dict)]
+    disclaimer = decision["disclaimer"].strip()
+
+    with st.container(border=True):
+        c_urg, c_status, c_auth = st.columns([2, 2, 2])
+        with c_urg:
+            st.badge(
+                f"Urgency: {urgency} (Level {urgency_level})",
+                color=URGENCY_BADGE_COLOR.get(urgency, "gray"),
+            )
+        with c_status:
+            st.badge(
+                f"Maintenance Status: {overall_status}",
+                color=STATUS_BADGE_COLOR.get(overall_status, "gray"),
+            )
+        with c_auth:
+            st.badge("Authoritative Python Decision", color="blue")
+
+        meta_parts = [f"Analysis Trust: {'Trusted' if is_trusted else 'UNTRUSTED'}"]
+        if isinstance(q_cat, str) and q_cat.strip():
+            if q_score is not None:
+                meta_parts.append(f"Quality: {q_cat.strip()} ({q_score}/100)")
+            else:
+                meta_parts.append(f"Quality: {q_cat.strip()}")
+        if isinstance(persistence_status, str) and persistence_status.strip():
+            pers_label = persistence_status.strip()
+            if persistent_sensors:
+                pers_label += f" ({', '.join(persistent_sensors)})"
+            meta_parts.append(f"Persistence: {pers_label}")
+        if isinstance(detected_pattern, str) and detected_pattern.strip():
+            meta_parts.append(f"Pattern: {detected_pattern.strip()}")
+        st.caption(" | ".join(meta_parts))
+
+        if urgency == URGENCY_VERIFY_TELEMETRY:
+            st.warning(
+                "Verify Telemetry First: Deterministic rules paused maintenance clearance until "
+                "sensor reliability, channel coverage, or historical continuity is verified."
+            )
+
+        st.markdown("#### Deterministic Explanation")
+        st.write(deterministic_summary)
+        if reasoning:
+            st.markdown("**Decision Rationale:**")
+            for item in reasoning:
+                st.markdown(f"- {item}")
+
+        st.markdown(f"**Recommended Action:** {recommended_action}")
+
+        if evidence:
+            st.markdown("**Supporting Evidence:**")
+            for item in evidence:
+                st.markdown(f"- {item}")
+
+        if conflicting_evidence:
+            st.markdown("**Conflicting Evidence / Uncertainty:**")
+            for item in conflicting_evidence:
+                st.markdown(f"- {item}")
+
+        if checklist:
+            with st.expander(f"Inspection Checklist ({len(checklist)} item(s))", expanded=False):
+                for step in checklist:
+                    prio = step.get("priority", "Standard")
+                    cat = step.get("category", "Inspection")
+                    chk = step.get("check", "")
+                    trig = step.get("trigger_reason", "")
+                    line = f"- **[{prio}] {cat}:** {chk}"
+                    if isinstance(trig, str) and trig.strip():
+                        line += f" *(Trigger: {trig.strip()})*"
+                    st.markdown(line)
+
+        st.caption(disclaimer)
 
 
 def render_motor_analytics_section(bundle):
@@ -1798,16 +2084,55 @@ def render_motor_analytics_section(bundle):
                 persistence_data = None
         else:
             persistence_data = None
+        priority_info = _find_motor_priority_info(bundle.get("priority_queue"), selected_motor)
+        try:
+            decision_data = _build_motor_decision_for_detail(
+                selected_analysis=selected_analysis,
+                history_data=history_data,
+                trend_dynamics=trend_dynamics,
+                persistence_data=persistence_data,
+                sensor_metrics=sensor_metrics,
+                priority_info=priority_info,
+                history_failed=history_failed,
+            )
+        except Exception as exc:
+            log_safe_event(
+                logger,
+                logging.ERROR,
+                "dashboard_section_error",
+                section="motor_maintenance_decision",
+                motor_id=sanitize_log_text(selected_motor, max_len=64),
+                exc_type=type(exc).__name__,
+            )
+            decision_data = None
         motor_detail = {
             "sensor_metrics": sensor_metrics,
             "history": history_data,
             "trend_dynamics": trend_dynamics,
             "persistence": persistence_data,
+            "decision": decision_data,
         }
         if isinstance(motor_detail_cache, dict) and not history_failed and sensor_metrics:
             if len(motor_detail_cache) >= 32:
                 motor_detail_cache.pop(next(iter(motor_detail_cache)))
             motor_detail_cache[motor_detail_key] = motor_detail
+
+    st.divider()
+    try:
+        render_maintenance_decision_card(selected_motor, motor_detail.get("decision"))
+    except Exception as exc:
+        log_safe_event(
+            logger,
+            logging.ERROR,
+            "dashboard_section_error",
+            section="motor_maintenance_decision_card",
+            motor_id=sanitize_log_text(selected_motor, max_len=64),
+            exc_type=type(exc).__name__,
+        )
+        st.error(
+            f"Unable to render the deterministic maintenance decision for {selected_motor}. "
+            "No healthy status is assumed."
+        )
 
     st.divider()
     try:
@@ -1818,6 +2143,7 @@ def render_motor_analytics_section(bundle):
             latest_ts,
             dataset_signature=dataset_signature,
             source_id=source_id,
+            decision=motor_detail.get("decision"),
         )
     except Exception as exc:
         log_safe_event(

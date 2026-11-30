@@ -3488,6 +3488,9 @@ class TestLoggingAndErrorBoundaries(unittest.TestCase):
                 ) as mock_motor_pdf, patch(
                     "src.gemini_explainer.generate_gemini_explanation",
                     side_effect=RuntimeError(f"gemini boom with key {fake_secret}"),
+                ), patch(
+                    "src.gemini_explainer.generate_gemini_decision_explanation",
+                    side_effect=RuntimeError(f"gemini decision boom with key {fake_secret}"),
                 ):
                     at = AppTest.from_file(
                         str(PROJECT_ROOT / "dashboard.py"), default_timeout=25
