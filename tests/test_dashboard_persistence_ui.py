@@ -60,7 +60,7 @@ class TestDashboardPersistenceUI(unittest.TestCase):
         self.assertTrue(any("No anomaly events recorded; no consecutive persistence streak observed" in c for c in m1_captions))
         self.assertTrue(any("Consecutive Streak: 0 current | 0 max (threshold 3)" in c for c in m1_captions))
 
-        # 2. Motor_02: Critical, persistent warnings on Temperature (5) & Vibration (8)
+        # 2. Motor_02: Critical, persistent warnings on Temperature (4) & Vibration (7) under Trusted Adaptive Baseline
         at.selectbox(key="analytics_motor").select("Motor_02").run()
         self.assertFalse(at.exception)
         self.assertEqual(len(at.error), 0)
@@ -68,8 +68,8 @@ class TestDashboardPersistenceUI(unittest.TestCase):
         self.assertTrue(
             any("Sustained consecutive anomalies (>= 3 consecutive abnormal readings) detected on: Temperature, Vibration" in c for c in m2_captions)
         )
-        self.assertTrue(any("Consecutive Streak: 5 current | 5 max (threshold 3)" in c for c in m2_captions))
-        self.assertTrue(any("Consecutive Streak: 8 current | 8 max (threshold 3)" in c for c in m2_captions))
+        self.assertTrue(any("Consecutive Streak: 4 current | 4 max (threshold 3)" in c for c in m2_captions))
+        self.assertTrue(any("Consecutive Streak: 7 current | 7 max (threshold 3)" in c for c in m2_captions))
         # Existing trend dynamics & baseline captions remain preserved
         self.assertTrue(any("Earlier Avg:" in c and "Recent Avg:" in c for c in m2_captions))
         self.assertTrue(any("Avg Change: +3.18 °C/reading" in c for c in m2_captions))
@@ -92,15 +92,15 @@ class TestDashboardPersistenceUI(unittest.TestCase):
         from streamlit.testing.v1 import AppTest
 
         # Motor M_RESET:
-        # - temperature has 2 anomalies ("80", "95") reset by "ERR" -> then "110" => max 2, current 1 (No Persistent Warning)
-        # - vibration has 3 consecutive anomalies ("3.0", "3.8", "5.0") then resets on "3.5" => Persistent Warning with reset notice!
+        # - temperature has 2 anomalies ("80", "95") preserved across 1 "ERR" (max_unknown_gap_records=1) -> "110" => 3 current | 3 max (Persistent Warning)
+        # - vibration has 4 consecutive anomalies ("3.0", "3.8", "5.0", "3.5") under Trusted Adaptive Baseline (baseline=2.0)
         csv_bytes = (
             "timestamp,motor_id,temperature,vibration,rpm\n"
             "2026-11-30 08:00:00,M_RESET,60.0,2.0,1450\n"
             "2026-11-30 08:10:00,M_RESET,80.0,3.0,1450\n"
             "2026-11-30 08:20:00,M_RESET,95.0,3.8,1450\n"
             "2026-11-30 08:30:00,M_RESET,ERR,5.0,1450\n"
-            "2026-11-30 08:40:00,M_RESET,110.0,3.5,1450\n"
+            "2026-11-30 08:40:00,M_RESET,110.0,2.0,1450\n"
         ).encode("utf-8")
 
         at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
@@ -116,9 +116,9 @@ class TestDashboardPersistenceUI(unittest.TestCase):
         self.assertFalse(at.exception)
 
         captions = [c.value for c in at.caption]
-        # Temperature reset by ERR -> 1 current | 2 max
-        self.assertTrue(any("Consecutive Streak: 1 current | 2 max (threshold 3)" in c for c in captions))
-        # Vibration achieved persistent 3-streak then reset to 0 after normal 3.5 reading
+        # Temperature preserved across single ERR -> 3 current | 3 max
+        self.assertTrue(any("Consecutive Streak: 3 current | 3 max (threshold 3)" in c for c in captions))
+        # Vibration achieved persistent 3-streak then reset to 0 after normal 2.0 reading
         self.assertTrue(any("Consecutive Streak: 0 current | 3 max (threshold 3)" in c for c in captions))
         self.assertTrue(any("Earlier persistent streak reset on Vibration" in c for c in captions))
         self.assertTrue(

@@ -20,6 +20,7 @@ import pandas as pd
 
 from src.data_loader import NUMERIC_COLUMNS, REQUIRED_COLUMNS
 from src.sensor_analysis import calculate_average, calculate_percentage_deviation
+from src.timestamp_utils import normalize_timestamp_sequence, safe_elapsed_seconds
 
 QUALITY_SETTINGS_DISCLAIMER = (
     "All plausibility limits, flatline/spike thresholds, staleness rules, and "
@@ -35,6 +36,8 @@ DEFAULT_QUALITY_CONFIG = {
         "vibration": (0.0, 50.0),
         "rpm": (0.0, 10000.0),
     },
+    # Mark analysis untrusted whenever any reading falls outside plausibility_limits
+    "untrust_on_implausible": True,
     # Configurable per-sensor minimum consecutive identical readings to flag
     # suspected flatline (does not classify stable varying readings as faulty)
     "flatline_min_consecutive": {
@@ -88,6 +91,8 @@ DEFAULT_QUALITY_CONFIG = {
         "good_min": 85.0,
         "fair_min": 60.0,
     },
+    # Explicit source timezone for naive timestamps (None = preserve all-naive, fail closed on mixed aware/naive)
+    "source_timezone": None,
 }
 
 
@@ -172,7 +177,7 @@ def load_raw_sensor_data(file_path):
     return df
 
 
-def _classify_cells(work_df):
+def _classify_cells(work_df, source_timezone=None):
     """Audit timestamp, motor_id, and numeric sensor cells without mutating work_df.
 
     Each inspected cell falls into at most one state: valid, missing, or invalid
@@ -181,6 +186,27 @@ def _classify_cells(work_df):
     missing_items = []
     invalid_items = []
     parsed_rows = []
+
+    has_ts_col = "timestamp" in work_df.columns
+    ts_meta = (
+        normalize_timestamp_sequence(
+            work_df["timestamp"].tolist(), source_timezone=source_timezone
+        )
+        if has_ts_col
+        else {
+            "timestamps": [None] * len(work_df),
+            "valid_count": 0,
+            "total_count": len(work_df),
+            "latest_arrival_valid": False,
+            "all_invalid": True,
+            "has_mixed_tz": False,
+            "invalid_source_timezone": False,
+            "has_ambiguous_tz": False,
+            "ambiguous_or_nonexistent_count": 0,
+            "tz_mode": "invalid",
+        }
+    )
+    norm_timestamps = ts_meta["timestamps"]
 
     present_cols = [
         col for col in ["timestamp", "motor_id"] + NUMERIC_COLUMNS if col in work_df.columns
@@ -193,19 +219,19 @@ def _classify_cells(work_df):
             "row_position": row_pos,
             "timestamp": None,
             "raw_timestamp": _format_raw_value(row["timestamp"])
-            if "timestamp" in work_df.columns
+            if has_ts_col
             else None,
             "motor_id": None,
             "sensors": {},
             "raw_sensors": {},
         }
 
-        if "timestamp" in work_df.columns:
+        if has_ts_col:
             raw_ts = row["timestamp"]
             if _is_missing_value(raw_ts):
                 missing_items.append({"row_index": orig_idx, "column": "timestamp", "raw_value": None})
             else:
-                ts_val = _parse_timestamp_value(raw_ts)
+                ts_val = norm_timestamps[row_pos]
                 if ts_val is None:
                     invalid_items.append(
                         {
@@ -253,6 +279,7 @@ def _classify_cells(work_df):
         "missing_items": missing_items,
         "invalid_items": invalid_items,
         "parsed_rows": parsed_rows,
+        "timestamp_meta": ts_meta,
     }
 
 
@@ -498,8 +525,8 @@ def _check_staleness(ordered_rows, config, reference_time):
     if gap_enabled and len(unique_timestamps) >= 2 and expected_interval > 0:
         max_gap = expected_interval * float(config["max_timestamp_gap_multiplier"])
         for idx in range(1, len(unique_timestamps)):
-            gap_seconds = (unique_timestamps[idx] - unique_timestamps[idx - 1]).total_seconds()
-            if gap_seconds > max_gap:
+            gap_seconds = safe_elapsed_seconds(unique_timestamps[idx], unique_timestamps[idx - 1])
+            if gap_seconds is not None and gap_seconds > max_gap:
                 timestamp_gaps.append(
                     {
                         "from_timestamp": unique_timestamps[idx - 1].strftime("%Y-%m-%d %H:%M:%S"),
@@ -519,14 +546,18 @@ def _check_staleness(ordered_rows, config, reference_time):
     elif reference_time is None:
         freshness_status = "not_checked_no_reference_time"
     else:
-        parsed_ref = _parse_timestamp_value(reference_time)
+        parsed_ref = normalize_timestamp_sequence(
+            [reference_time], source_timezone=config.get("source_timezone")
+        )["timestamps"][0]
         if parsed_ref is None or not unique_timestamps:
             freshness_status = "not_checked_invalid_or_empty"
         else:
             latest_ts = unique_timestamps[-1]
-            age_seconds = (parsed_ref - latest_ts).total_seconds()
+            age_seconds = safe_elapsed_seconds(parsed_ref, latest_ts)
             max_staleness = float(config["max_staleness_seconds"])
-            if age_seconds > max_staleness:
+            if age_seconds is None:
+                freshness_status = "not_checked_invalid_or_empty"
+            elif age_seconds > max_staleness:
                 freshness_status = "checked_stale"
                 freshness_finding = {
                     "latest_timestamp": latest_ts.strftime("%Y-%m-%d %H:%M:%S"),
@@ -727,7 +758,8 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
         }
 
     work_df = motor_df.copy()
-    audit = _classify_cells(work_df)
+    audit = _classify_cells(work_df, source_timezone=active_config.get("source_timezone"))
+    ts_meta = audit["timestamp_meta"]
     dup_info = _check_duplicates(audit["parsed_rows"])
     ordered_rows = _build_chronological_valid_series(audit["parsed_rows"])
     implausible_items, plausible_series = _check_plausibility(ordered_rows, active_config)
@@ -735,7 +767,24 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
     flatline_items = _check_flatlines(plausible_series, active_config)
     stale_info = _check_staleness(ordered_rows, active_config, reference_time)
 
-    valid_ts_count = sum(1 for rec in audit["parsed_rows"] if rec["timestamp"] is not None)
+    valid_ts_count = ts_meta["valid_count"]
+    conflicting_ts_strs = {
+        item["timestamp"] for item in dup_info["duplicate_timestamps"]
+    }
+    latest_valid_ts_str = (
+        ordered_rows[-1]["timestamp"].strftime("%Y-%m-%d %H:%M:%S")
+        if ordered_rows and ordered_rows[-1]["timestamp"] is not None
+        else None
+    )
+    latest_timestamp_conflicting = bool(
+        latest_valid_ts_str is not None and latest_valid_ts_str in conflicting_ts_strs
+    )
+    timestamp_integrity_failed = bool(
+        (not ts_meta["latest_arrival_valid"])
+        or ts_meta["all_invalid"]
+        or ts_meta["has_ambiguous_tz"]
+        or latest_timestamp_conflicting
+    )
     usable_channels = sum(
         1 for sensor in NUMERIC_COLUMNS if len(plausible_series.get(sensor, [])) >= 2
     )
@@ -768,13 +817,21 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
     else:
         quality_category = "Poor"
 
-    is_trusted = quality_category in ("Good", "Fair")
-    if quality_category == "Good":
-        confidence_level = "High"
-    elif quality_category == "Fair":
-        confidence_level = "Moderate"
-    else:
+    untrusted_due_to_implausible = bool(
+        active_config.get("untrust_on_implausible", True)
+        and issue_counts["implausible_readings"] > 0
+    )
+    is_trusted = (
+        (quality_category in ("Good", "Fair"))
+        and (not untrusted_due_to_implausible)
+        and (not timestamp_integrity_failed)
+    )
+    if not is_trusted:
         confidence_level = "Untrusted"
+    elif quality_category == "Good":
+        confidence_level = "High"
+    else:
+        confidence_level = "Moderate"
 
     findings = []
     if issue_counts["missing_cells"]:
@@ -804,13 +861,45 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
     if stale_info["freshness_finding"] is not None:
         findings.append(stale_info["freshness_finding"]["detail"])
 
+    if ts_meta["has_mixed_tz"]:
+        findings.append(
+            "Mixed timezone-aware and timezone-naive timestamps detected with unknown source_timezone; failing closed."
+        )
+    elif ts_meta["invalid_source_timezone"]:
+        findings.append("Configured source_timezone is invalid; failing closed.")
+    elif ts_meta["all_invalid"]:
+        findings.append("All timestamps are missing or invalid; chronological state cannot be trusted.")
+    elif not ts_meta["latest_arrival_valid"]:
+        findings.append(
+            "Latest arrival packet has a missing, invalid, or ambiguous timestamp; failing closed."
+        )
+    if ts_meta["ambiguous_or_nonexistent_count"]:
+        findings.append(
+            f"Detected {ts_meta['ambiguous_or_nonexistent_count']} ambiguous or nonexistent DST timestamp(s)."
+        )
+    if latest_timestamp_conflicting:
+        findings.append(
+            "Latest chronological timestamp has conflicting duplicate records; failing closed."
+        )
+
     if not findings:
         findings.append(
             "All checked telemetry checks passed (no missing, invalid, duplicate, "
             "implausible, spike, or flatline issues detected)."
         )
 
-    if quality_category == "Good":
+    if timestamp_integrity_failed and quality_category in ("Good", "Fair") and not untrusted_due_to_implausible:
+        trust_summary = (
+            f"{quality_category} data quality (score {score}/100), but motor health analysis is UNTRUSTED: "
+            "timestamp integrity or latest-packet duplicate conflict check failed. Verify Telemetry First."
+        )
+    elif untrusted_due_to_implausible and quality_category in ("Good", "Fair"):
+        trust_summary = (
+            f"{quality_category} data quality (score {score}/100), but motor health analysis is UNTRUSTED: "
+            f"detected {issue_counts['implausible_readings']} physically implausible reading(s) outside "
+            "configured plausibility limits. Verify raw sensor telemetry before acting on health status."
+        )
+    elif quality_category == "Good":
         trust_summary = (
             f"Good data quality (score {score}/100): telemetry checks support deterministic "
             "motor health analysis."
@@ -857,6 +946,17 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
             "freshness_finding": stale_info["freshness_finding"],
         },
         "freshness_check_status": stale_info["freshness_status"],
+        "timestamp_integrity": {
+            "latest_arrival_valid": ts_meta["latest_arrival_valid"],
+            "all_invalid": ts_meta["all_invalid"],
+            "has_mixed_tz": ts_meta["has_mixed_tz"],
+            "has_ambiguous_tz": ts_meta["has_ambiguous_tz"],
+            "ambiguous_or_nonexistent_count": ts_meta["ambiguous_or_nonexistent_count"],
+            "latest_timestamp_conflicting": latest_timestamp_conflicting,
+            "tz_mode": ts_meta["tz_mode"],
+            "integrity_passed": not timestamp_integrity_failed,
+        },
+        "plausibility_limits": deepcopy(active_config["plausibility_limits"]),
         "settings_disclaimer": QUALITY_SETTINGS_DISCLAIMER,
     }
 

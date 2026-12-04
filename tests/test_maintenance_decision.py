@@ -107,8 +107,8 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
         self.assertIn("latest=84.6 °C", ev_text)
         self.assertIn("pct_deviation=24.27%", ev_text)
         self.assertIn("latest=5.3 mm/s", ev_text)
-        self.assertIn("consecutive_streak=5 current / 5 max", ev_text)
-        self.assertIn("consecutive_streak=8 current / 8 max", ev_text)
+        self.assertIn("consecutive_streak=4 current / 4 max", ev_text)
+        self.assertIn("consecutive_streak=7 current / 7 max", ev_text)
 
         # 3. Motor_03: Warning, short-run vibration spike -> Priority Inspection
         a3, h3, d3, p3, m3, pr3 = _run_pipeline_inputs(df, "Motor_03", fq)

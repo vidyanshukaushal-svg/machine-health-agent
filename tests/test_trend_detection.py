@@ -134,6 +134,11 @@ class TestHistoricalTrendDynamicsIntegration(unittest.TestCase):
             "total_anomalies",
             "sensor_trends",
             "status_history",
+            "baseline_state",
+            "any_drift_paused",
+            "any_baseline_untrusted",
+            "timestamp_integrity",
+            "duplicate_summary",
         }
         hist_m2 = analyze_motor_history(df, "Motor_02")
         self.assertEqual(set(hist_m2.keys()), hist_keys)

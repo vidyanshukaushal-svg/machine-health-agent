@@ -8,8 +8,9 @@ import math
 import pandas as pd
 
 from src.anomaly_detection import detect_percentage_anomaly
-from src.data_quality import assess_motor_data_quality
+from src.data_quality import DEFAULT_QUALITY_CONFIG, assess_motor_data_quality
 from src.motor_health import analyze_motor_health
+from src.timestamp_utils import prepare_chronological_records
 
 
 def _qualify_status_label(overall_status, data_quality):
@@ -68,29 +69,131 @@ def analyze_motor(motor_data, print_report=True, data_quality=None):
     return result
 
 
-def _extract_ordered_finite_readings(motor_df, sensor_name):
-    """Extract chronologically ordered finite readings without modifying motor_df."""
-    if not isinstance(motor_df, pd.DataFrame) or motor_df.empty or sensor_name not in motor_df.columns:
-        return []
+def _parse_finite_float(val):
+    """Return finite float if val is numeric and finite (excluding bool), else None."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(str(val).strip()) if isinstance(val, str) else float(val)
+    except (TypeError, ValueError):
+        return None
+    if math.isfinite(num):
+        return num
+    return None
 
-    work = motor_df.copy()
-    if "timestamp" in work.columns:
-        work["_parsed_ts"] = pd.to_datetime(work["timestamp"], errors="coerce")
-        with_ts = work.dropna(subset=["_parsed_ts"])
-        if not with_ts.empty:
-            work = with_ts.sort_values(by="_parsed_ts", kind="mergesort")
+
+def _is_within_bounds(num, plausibility_bounds):
+    """Return True when num is within optional (low, high) plausibility bounds."""
+    if plausibility_bounds is None:
+        return True
+    low, high = plausibility_bounds
+    if low is not None and num < float(low):
+        return False
+    if high is not None and num > float(high):
+        return False
+    return True
+
+
+def extract_ordered_channel_series(
+    motor_df,
+    sensor_name,
+    plausibility_bounds=None,
+    source_timezone=None,
+):
+    """Extract chronologically ordered finite readings and final-sample validity.
+
+    Returns (readings, latest_is_valid) without mutating motor_df.
+    Fails closed (latest_is_valid=False) if timestamps are all invalid, mixed
+    naive/aware without source_timezone, latest arrival timestamp is invalid, or
+    the latest chronological timestamp has conflicting duplicate values.
+    """
+    if not isinstance(motor_df, pd.DataFrame) or motor_df.empty or sensor_name not in motor_df.columns:
+        return [], False
+
+    if "timestamp" in motor_df.columns:
+        prep = prepare_chronological_records(motor_df, source_timezone=source_timezone)
+        ts_meta = prep["timestamp_meta"]
+        ordered_records = prep["ordered_records"]
+        if (
+            ts_meta["all_invalid"]
+            or not ts_meta["latest_arrival_valid"]
+            or ts_meta["has_ambiguous_tz"]
+            or prep["latest_timestamp_conflicting"]
+            or not ordered_records
+        ):
+            readings = []
+            for rec in ordered_records:
+                if rec.get("is_conflicting_duplicate"):
+                    continue
+                num = rec["sensors"].get(sensor_name)
+                if num is not None and _is_within_bounds(num, plausibility_bounds):
+                    readings.append(num)
+            return readings, False
+
+        readings = []
+        latest_is_valid = False
+        last_idx = len(ordered_records) - 1
+        for idx, rec in enumerate(ordered_records):
+            if rec.get("is_conflicting_duplicate"):
+                if idx == last_idx:
+                    latest_is_valid = False
+                    continue
+                num = rec.get("trend_sensors", {}).get(sensor_name)
+                if num is not None and _is_within_bounds(num, plausibility_bounds):
+                    readings.append(num)
+                continue
+            num = rec["sensors"].get(sensor_name)
+            is_valid = num is not None and _is_within_bounds(num, plausibility_bounds)
+            if is_valid:
+                readings.append(num)
+            if idx == last_idx:
+                latest_is_valid = is_valid
+        return readings, latest_is_valid
+
+    values = motor_df[sensor_name].tolist()
+    if not values:
+        return [], False
 
     readings = []
-    for val in work[sensor_name].tolist():
-        if val is None or isinstance(val, bool):
-            continue
-        try:
-            num = float(str(val).strip()) if isinstance(val, str) else float(val)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(num):
+    latest_is_valid = False
+    last_idx = len(values) - 1
+    for idx, val in enumerate(values):
+        num = _parse_finite_float(val)
+        is_valid = num is not None and _is_within_bounds(num, plausibility_bounds)
+        if is_valid:
             readings.append(num)
+        if idx == last_idx:
+            latest_is_valid = is_valid
+    return readings, latest_is_valid
+
+
+def _extract_ordered_finite_readings(motor_df, sensor_name):
+    """Extract chronologically ordered finite readings without modifying motor_df."""
+    readings, _ = extract_ordered_channel_series(motor_df, sensor_name)
     return readings
+
+
+def apply_latest_validity_overrides(result, latest_valid_by_sensor, data_quality=None):
+    """Mark any channel with an invalid/missing latest sample as Insufficient Data."""
+    if not isinstance(result, dict) or not isinstance(latest_valid_by_sensor, dict):
+        return result
+    sensor_results = result.get("sensor_results")
+    if not isinstance(sensor_results, dict):
+        return result
+
+    changed = False
+    for sensor_name, is_valid in latest_valid_by_sensor.items():
+        if not is_valid and sensor_name in sensor_results:
+            if sensor_results[sensor_name] != "Insufficient Data":
+                sensor_results[sensor_name] = "Insufficient Data"
+                changed = True
+
+    if changed:
+        overall_status = analyze_motor_health(sensor_results)
+        result["overall_status"] = overall_status
+        if isinstance(data_quality, dict):
+            result["qualified_status"] = _qualify_status_label(overall_status, data_quality)
+    return result
 
 
 def analyze_motor_with_quality(
@@ -112,10 +215,19 @@ def analyze_motor_with_quality(
         reference_time=reference_time,
     )
     resolved_id = quality.get("motor_id", motor_id or "Unknown Motor")
-    payload = {
-        "motor_name": resolved_id,
-        "temperature": _extract_ordered_finite_readings(motor_df, "temperature"),
-        "vibration": _extract_ordered_finite_readings(motor_df, "vibration"),
-        "rpm": _extract_ordered_finite_readings(motor_df, "rpm"),
-    }
-    return analyze_motor(payload, print_report=print_report, data_quality=quality)
+    plausibility_limits = quality.get("plausibility_limits") or DEFAULT_QUALITY_CONFIG["plausibility_limits"]
+    source_timezone = quality_config.get("source_timezone") if isinstance(quality_config, dict) else None
+    payload = {"motor_name": resolved_id}
+    latest_valid_by_sensor = {}
+    for sensor_name in ("temperature", "vibration", "rpm"):
+        readings, latest_valid = extract_ordered_channel_series(
+            motor_df,
+            sensor_name,
+            plausibility_bounds=plausibility_limits.get(sensor_name),
+            source_timezone=source_timezone,
+        )
+        payload[sensor_name] = readings
+        latest_valid_by_sensor[sensor_name] = latest_valid
+
+    result = analyze_motor(payload, print_report=print_report, data_quality=quality)
+    return apply_latest_validity_overrides(result, latest_valid_by_sensor, data_quality=quality)

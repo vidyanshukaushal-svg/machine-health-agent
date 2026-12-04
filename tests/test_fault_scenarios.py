@@ -324,14 +324,8 @@ class TestRealisticFaultScenarios(unittest.TestCase):
             any("flatline" in f.lower() for f in out_d4["quality"]["findings"])
         )
 
-    @unittest.expectedFailure
     def test_known_limitation_latest_row_invalid_reading_dropped_before_motor_analysis(self):
-        """Regression characterization: trailing invalid value is currently dropped, masking dropout.
-
-        Known defect: src.motor_analysis._extract_ordered_finite_readings() filters out invalid
-        strings prior to analyze_motor(), so row 4 (60.2 C) becomes 'latest' instead of reporting
-        Insufficient Data / Verify Telemetry First for row 5 ('ERR_LATEST').
-        """
+        """Regression test: trailing invalid value must mark channel Insufficient Data / Verify Telemetry First."""
         df_trailing_bad = _make_motor_df(
             motor_id="M_TRAILING_BAD",
             temperatures=[60.0, 60.1, 59.9, 60.0, 60.2, "ERR_LATEST"],

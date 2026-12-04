@@ -4,6 +4,8 @@
 import math
 import pandas as pd
 
+from src.timestamp_utils import normalize_timestamp_sequence, safe_elapsed_seconds
+
 
 def _parse_finite_float(value):
     """Return a finite float if valid, otherwise None (rejects bool/None/NaN/Inf/str errors)."""
@@ -45,6 +47,8 @@ def _align_valid_readings_and_timestamps(readings, timestamps=None):
 
     ts_list = list(timestamps)
     pair_count = min(len(reading_list), len(ts_list))
+    norm_meta = normalize_timestamp_sequence(ts_list[:pair_count])
+    norm_ts = norm_meta["timestamps"]
     aligned_readings = []
     aligned_timestamps = []
 
@@ -52,8 +56,8 @@ def _align_valid_readings_and_timestamps(readings, timestamps=None):
         num = _parse_finite_float(reading_list[idx])
         if num is None:
             continue
-        ts_val = pd.to_datetime(ts_list[idx], errors="coerce")
-        if pd.isna(ts_val):
+        ts_val = norm_ts[idx]
+        if ts_val is None:
             continue
         aligned_readings.append(num)
         aligned_timestamps.append(ts_val)
@@ -79,11 +83,8 @@ def assess_timestamp_spacing(timestamps):
             "note": "Timestamps unavailable; rate reflects change per observation only.",
         }
 
-    parsed = []
-    for ts in timestamps:
-        t = pd.to_datetime(ts, errors="coerce")
-        if not pd.isna(t):
-            parsed.append(t)
+    norm_meta = normalize_timestamp_sequence(timestamps)
+    parsed = [ts for ts in norm_meta["timestamps"] if ts is not None]
 
     if len(parsed) < 2:
         return {
@@ -97,10 +98,20 @@ def assess_timestamp_spacing(timestamps):
         }
 
     deltas = [
-        (parsed[idx] - parsed[idx - 1]).total_seconds()
+        safe_elapsed_seconds(parsed[idx], parsed[idx - 1])
         for idx in range(1, len(parsed))
     ]
-    total_elapsed = (parsed[-1] - parsed[0]).total_seconds()
+    total_elapsed = safe_elapsed_seconds(parsed[-1], parsed[0])
+    if any(dt is None for dt in deltas) or total_elapsed is None:
+        return {
+            "status": "incompatible_timestamps",
+            "is_equally_spaced": False,
+            "supports_time_rate": False,
+            "has_duplicates": False,
+            "interval_seconds": None,
+            "elapsed_seconds": None,
+            "note": "Incompatible or ambiguous timestamps; rate reflects per-observation step only.",
+        }
     has_duplicates = any(dt == 0 for dt in deltas)
     has_negative = any(dt < 0 for dt in deltas)
 

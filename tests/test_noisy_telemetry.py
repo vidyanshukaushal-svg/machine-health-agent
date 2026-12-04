@@ -210,10 +210,9 @@ class TestMissingReadingsNoisyTelemetry(unittest.TestCase):
         self.assertEqual(out["analysis"]["overall_status"], "Insufficient Data")
         self.assertEqual(out["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
 
-    @unittest.expectedFailure
     def test_latest_row_missing_or_invalid_should_not_be_masked_by_prior_row(self):
-        # Known defect #1: _extract_ordered_finite_readings() strips trailing None/'ERR',
-        # silently evaluating row N-2 as latest instead of surfacing missing live telemetry.
+        # Stage A fix: missing/invalid final chronological reading must mark channel Insufficient Data
+        # and trigger Verify Telemetry First rather than silently evaluating row N-2.
         df = _make_noisy_df(
             motor_id="M_TRAIL_MASK",
             temperatures=[60.0, 60.1, 60.2, 60.0, 60.2, None],
@@ -221,9 +220,48 @@ class TestMissingReadingsNoisyTelemetry(unittest.TestCase):
             rpms=[1450, 1451, 1450, 1449, 1450, 1451],
         )
         out = _run_full_pipeline(df, "M_TRAIL_MASK")
-        # Observed today: analysis evaluates row 4 (60.2 °C -> Normal Behaviour -> Routine Monitoring).
-        # Desired safety property: missing/invalid latest temperature should trigger verification.
+        self.assertEqual(out["analysis"]["sensor_results"]["temperature"], "Insufficient Data")
+        self.assertEqual(out["analysis"]["overall_status"], "Insufficient Data")
         self.assertEqual(out["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+    def test_out_of_order_trailing_invalid_readings_across_channels_and_dashboard_parity(self):
+        import dashboard as dash_mod
+
+        tokens = [None, "ERR", float("nan"), float("inf"), float("-inf")]
+        base_ts = _make_timestamps(6)
+        # Shuffle so the chronologically latest timestamp (idx 5) sits in the middle of input rows
+        order = [0, 2, 5, 1, 4, 3]
+        shuffled_ts = [base_ts[i] for i in order]
+
+        for sensor_name in ("temperature", "vibration", "rpm"):
+            for tok in tokens:
+                with self.subTest(sensor=sensor_name, token=repr(tok)):
+                    vals_t = [60.0, 60.1, 60.2, 60.0, 60.1, 60.2]
+                    vals_v = [2.0, 2.1, 2.0, 2.1, 2.0, 2.1]
+                    vals_r = [1450, 1451, 1449, 1450, 1451, 1450]
+                    target_map = {"temperature": vals_t, "vibration": vals_v, "rpm": vals_r}
+                    target_map[sensor_name][5] = tok  # chronologically latest sample
+
+                    df = _make_noisy_df(
+                        f"M_OOO_{sensor_name}",
+                        [vals_t[i] for i in order],
+                        [vals_v[i] for i in order],
+                        [vals_r[i] for i in order],
+                        timestamps=shuffled_ts,
+                    )
+                    out = _run_full_pipeline(df, f"M_OOO_{sensor_name}")
+                    self.assertEqual(
+                        out["analysis"]["sensor_results"][sensor_name], "Insufficient Data"
+                    )
+                    self.assertEqual(out["analysis"]["overall_status"], "Insufficient Data")
+                    self.assertEqual(out["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+                    fleet_analyses = dash_mod.compute_fleet_analyses(
+                        df, fleet_quality=assess_fleet_data_quality(df)
+                    )
+                    dash_res = fleet_analyses[f"M_OOO_{sensor_name}"]
+                    self.assertEqual(dash_res["sensor_results"][sensor_name], "Insufficient Data")
+                    self.assertEqual(dash_res["overall_status"], "Insufficient Data")
 
 
 class TestSpikesAndOutliersNoisyTelemetry(unittest.TestCase):
@@ -446,10 +484,9 @@ class TestTimestampAndSamplingErrorsNoisyTelemetry(unittest.TestCase):
         self.assertTrue(dyn["timestamp_spacing"]["has_duplicates"])
         self.assertIsNone(dyn["rate_per_hour"])
 
-    @unittest.expectedFailure
     def test_duplicate_timestamps_should_not_inflate_persistence_to_urgent_review(self):
-        # Known defect #2: 3 identical rows at timestamp 08:40:00 with anomalous 78.0 °C
-        # accumulate consecutive_anomalous_count == 3 in historical_monitoring -> Urgent Review.
+        # Phase 4E.3 fix: conflicting duplicate records at timestamp 08:40:00
+        # emit at most one ambiguous observation and fail closed instead of inflating persistence.
         ts_dup = [
             "2026-11-30 08:00:00",
             "2026-11-30 08:10:00",
@@ -549,12 +586,12 @@ class TestTimestampAndSamplingErrorsNoisyTelemetry(unittest.TestCase):
         self.assertEqual(out["quality"]["quality_category"], "Fair")
         self.assertEqual(out["quality"]["quality_score"], 84.0)
         self.assertEqual(out["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
-        # Verify cross-module discrepancy: historical_monitoring drops all NaT rows (0),
-        # while motor_analysis falls back to arrival order on valid numeric readings.
+        # Phase 4E.3 fail-closed behavior: both historical_monitoring (reading_count=0)
+        # and motor_analysis (overall_status=Insufficient Data) fail closed on all-invalid timestamps.
         self.assertEqual(out["history"]["reading_count"], 0)
-        self.assertEqual(out["analysis"]["overall_status"], "Normal")
+        self.assertEqual(out["analysis"]["overall_status"], "Insufficient Data")
         self.assertEqual(
-            out["analysis"]["sensor_results"]["temperature"], "Normal Behaviour"
+            out["analysis"]["sensor_results"]["temperature"], "Insufficient Data"
         )
 
 
@@ -577,10 +614,9 @@ class TestIntermittentSignalsAndRecoveryNoisyTelemetry(unittest.TestCase):
         )
         self.assertEqual(out["decision"]["urgency"], URGENCY_ROUTINE_MONITORING)
 
-    @unittest.expectedFailure
     def test_intermittent_invalid_packets_during_ongoing_fault_should_preserve_persistence(self):
-        # Known defect #5: 'ERR' cells reset current_streak = 0 in _scan_incremental_history(),
-        # downgrading sustained [85.0, 'ERR', 86.0, 'ERR', 87.0] °C fault to Transient Warning.
+        # Phase 4E.3 fix: bounded unknown-gap (max_unknown_gap_records=1) preserves
+        # persistence across [85.0, 'ERR', 86.0, 'ERR', 87.0] °C fault -> Urgent Review.
         df = _make_noisy_df(
             motor_id="M_FAULT_INTERMIT",
             temperatures=[60.0, 60.1, 60.0, 60.2, 60.1, 60.0, 60.2, 85.0, "ERR", 86.0, "ERR", 87.0],
@@ -886,12 +922,10 @@ class TestIntermittentSignalsAndRecoveryNoisyTelemetry(unittest.TestCase):
 class TestImplausibleFiniteReadingsNoisyTelemetry(unittest.TestCase):
     """Category 7 (Required): Finite physically implausible telemetry trust & handling."""
 
-    @unittest.expectedFailure
     def test_implausible_finite_readings_should_not_be_trusted_as_valid_motor_telemetry(self):
-        # Known defect #7: Finite physically implausible values (5000.0 °C and -100.0 RPM) deduct
-        # -30.0 points (2 * 15.0) over 8 rows -> score 70.0 ('Fair', is_analysis_trusted=True),
-        # and _extract_ordered_finite_readings() lets them pass straight into analyze_motor()
-        # instead of rejecting untrusted sensor telemetry (Verify Telemetry First).
+        # Stage B fix: physically implausible values (5000.0 °C and -100.0 RPM) preserve their
+        # 70.0 numeric score, but untrust_on_implausible=True marks telemetry Untrusted -> Verify Telemetry First,
+        # excludes 5000.0 from temperature baseline, and marks latest -100.0 RPM Insufficient Data.
         df = _make_noisy_df(
             motor_id="M_IMPLAUSIBLE_FINITE",
             temperatures=[60.0, 60.2, 60.1, 60.0, 5000.0, 60.2, 60.1, 60.0],
@@ -899,11 +933,61 @@ class TestImplausibleFiniteReadingsNoisyTelemetry(unittest.TestCase):
             rpms=[1450, 1451, 1449, 1450, 1451, 1450, 1449, -100.0],
         )
         out = _run_full_pipeline(df, "M_IMPLAUSIBLE_FINITE")
-        # Verify the implausible count is detected in quality metadata...
         self.assertEqual(out["quality"]["issue_counts"]["implausible_readings"], 2)
-        # ...but fail-closed safety asserts telemetry containing 5000 °C / -100 RPM must not be trusted.
+        self.assertEqual(out["quality"]["quality_score"], 70.0)
         self.assertFalse(out["quality"]["is_analysis_trusted"])
+        self.assertEqual(out["quality"]["confidence_level"], "Untrusted")
+        self.assertIn("UNTRUSTED", out["quality"]["trust_summary"])
+        self.assertEqual(out["analysis"]["sensor_results"]["temperature"], "Normal Behaviour")
+        self.assertEqual(out["analysis"]["sensor_results"]["rpm"], "Insufficient Data")
         self.assertEqual(out["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+    def test_single_mid_series_implausible_excluded_from_baseline_and_untrusted(self):
+        # Single mid-series 5000.0 °C spike at row 3: score=85.0 (Good), yet untrusted & excluded from baseline
+        df = _make_noisy_df(
+            motor_id="M_MID_IMP",
+            temperatures=[60.0, 60.1, 60.0, 5000.0, 60.2, 60.1, 60.0, 60.2],
+            vibrations=[2.0, 2.1, 2.0, 2.1, 2.0, 2.1, 2.0, 2.1],
+            rpms=[1450, 1451, 1449, 1450, 1451, 1450, 1449, 1450],
+        )
+        out = _run_full_pipeline(df, "M_MID_IMP")
+        self.assertEqual(out["quality"]["issue_counts"]["implausible_readings"], 1)
+        self.assertEqual(out["quality"]["quality_score"], 85.0)
+        self.assertFalse(out["quality"]["is_analysis_trusted"])
+        self.assertEqual(out["quality"]["confidence_level"], "Untrusted")
+        # 5000.0 °C must not poison prior mean for row 7 (60.2 °C stays Normal Behaviour)
+        self.assertEqual(out["analysis"]["sensor_results"]["temperature"], "Normal Behaviour")
+        self.assertEqual(out["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+    def test_custom_plausibility_limits_honored_consistently_across_modules(self):
+        import dashboard as dash_mod
+
+        custom_cfg = {"plausibility_limits": {"temperature": (0.0, 90.0)}}
+        df = _make_noisy_df(
+            motor_id="M_CUSTOM_LIM",
+            temperatures=[60.0, 60.1, 60.2, 60.0, 60.1, 95.0],
+            vibrations=[2.0, 2.1, 2.0, 2.1, 2.0, 2.1],
+            rpms=[1450, 1451, 1449, 1450, 1451, 1450],
+        )
+        fleet_q = assess_fleet_data_quality(df, config=custom_cfg)
+        mq = fleet_q["motor_quality"]["M_CUSTOM_LIM"]
+        self.assertEqual(mq["issue_counts"]["implausible_readings"], 1)
+        self.assertFalse(mq["is_analysis_trusted"])
+
+        analysis = analyze_motor_with_quality(
+            df, motor_id="M_CUSTOM_LIM", quality_config=custom_cfg
+        )
+        self.assertFalse(analysis["is_analysis_trusted"])
+        self.assertEqual(analysis["sensor_results"]["temperature"], "Insufficient Data")
+
+        dash_analyses = dash_mod.compute_fleet_analyses(
+            df, fleet_quality=fleet_q, quality_config=custom_cfg
+        )
+        self.assertEqual(
+            dash_analyses["M_CUSTOM_LIM"]["sensor_results"]["temperature"],
+            "Insufficient Data",
+        )
+        self.assertFalse(dash_analyses["M_CUSTOM_LIM"]["is_analysis_trusted"])
 
 
 if __name__ == "__main__":

@@ -34,6 +34,7 @@ from src.data_audit import (
 )
 from src.data_loader import NUMERIC_COLUMNS, load_sensor_data
 from src.data_quality import (
+    DEFAULT_QUALITY_CONFIG,
     QUALITY_SETTINGS_DISCLAIMER,
     assess_fleet_data_quality,
     load_raw_sensor_data,
@@ -73,9 +74,14 @@ from src.maintenance_decision import (
 )
 from src.maintenance_explainer import generate_maintenance_explanation
 from src.maintenance_priority import rank_fleet_priorities
-from src.motor_analysis import analyze_motor
+from src.motor_analysis import (
+    analyze_motor,
+    apply_latest_validity_overrides,
+    extract_ordered_channel_series,
+)
 from src.motor_statistics import calculate_motor_statistics_from_df
 from src.motor_visualization import create_motor_charts_from_df
+from src.timestamp_utils import normalize_timestamp_sequence
 from src.report_generator import (
     DEFAULT_DATASET_LABEL,
     build_audit_report_data,
@@ -260,14 +266,29 @@ def _extract_valid_motor_ids(df):
     return sorted(cleaned)
 
 
-def _extract_latest_timestamp_str(df):
-    """Parse timestamps safely on a temporary series and return latest formatted timestamp."""
+def _extract_latest_timestamp_str(df, source_timezone=None):
+    """Parse timestamps safely via shared normalization and return latest formatted timestamp.
+
+    Returns 'N/A (Invalid/Untrusted Latest)' if the latest arrival timestamp is
+    invalid, mixed, ambiguous, or untrusted rather than displaying an older timestamp.
+    """
     if not isinstance(df, pd.DataFrame) or df.empty or "timestamp" not in df.columns:
         return "N/A"
-    parsed = pd.to_datetime(df["timestamp"], errors="coerce").dropna()
-    if parsed.empty:
-        return "N/A"
-    return parsed.max().strftime("%Y-%m-%d %H:%M:%S")
+    ts_meta = normalize_timestamp_sequence(
+        df["timestamp"].tolist(), source_timezone=source_timezone
+    )
+    if (
+        ts_meta["all_invalid"]
+        or ts_meta["has_mixed_tz"]
+        or ts_meta["has_ambiguous_tz"]
+        or ts_meta["invalid_source_timezone"]
+        or not ts_meta["latest_arrival_valid"]
+    ):
+        return "N/A (Invalid/Untrusted Latest)"
+    valid_ts = [ts for ts in ts_meta["timestamps"] if ts is not None]
+    if not valid_ts:
+        return "N/A (Invalid/Untrusted Latest)"
+    return max(valid_ts).strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _filter_motor_rows(df, motor_id):
@@ -309,26 +330,7 @@ def _compute_dataframe_signature(df):
 
 def _extract_chronological_finite_readings(motor_df, sensor_name):
     """Extract chronologically ordered finite floats for one motor channel on a copy."""
-    if not isinstance(motor_df, pd.DataFrame) or motor_df.empty or sensor_name not in motor_df.columns:
-        return []
-
-    work = motor_df.copy()
-    if "timestamp" in work.columns:
-        work["_parsed_ts"] = pd.to_datetime(work["timestamp"], errors="coerce")
-        with_ts = work.dropna(subset=["_parsed_ts"])
-        if not with_ts.empty:
-            work = with_ts.sort_values(by="_parsed_ts", kind="mergesort")
-
-    readings = []
-    for val in work[sensor_name].tolist():
-        if val is None or isinstance(val, bool):
-            continue
-        try:
-            num = float(str(val).strip()) if isinstance(val, str) else float(val)
-        except (TypeError, ValueError):
-            continue
-        if math.isfinite(num):
-            readings.append(num)
+    readings, _ = extract_ordered_channel_series(motor_df, sensor_name)
     return readings
 
 
@@ -339,26 +341,46 @@ def _format_metric_value(value, unit=""):
     return f"{value} {unit}".strip()
 
 
-def compute_fleet_analyses(df, fleet_quality=None):
+def compute_fleet_analyses(df, fleet_quality=None, quality_config=None):
     """Run existing analyze_motor() logic once per valid motor using isolated finite readings."""
     motor_quality_map = (
         fleet_quality.get("motor_quality", {})
         if isinstance(fleet_quality, dict)
         else {}
     )
+    default_limits = DEFAULT_QUALITY_CONFIG["plausibility_limits"]
+    override_limits = (
+        quality_config.get("plausibility_limits")
+        if isinstance(quality_config, dict)
+        and isinstance(quality_config.get("plausibility_limits"), dict)
+        else None
+    )
     analyses = {}
     for motor_id in _extract_valid_motor_ids(df):
         motor_rows = _filter_motor_rows(df, motor_id)
-        payload = {
-            "motor_name": motor_id,
-            "temperature": _extract_chronological_finite_readings(motor_rows, "temperature"),
-            "vibration": _extract_chronological_finite_readings(motor_rows, "vibration"),
-            "rpm": _extract_chronological_finite_readings(motor_rows, "rpm"),
-        }
-        analyses[motor_id] = analyze_motor(
+        motor_q = motor_quality_map.get(motor_id)
+        q_limits = (
+            override_limits
+            or (motor_q.get("plausibility_limits") if isinstance(motor_q, dict) else None)
+            or default_limits
+        )
+        payload = {"motor_name": motor_id}
+        latest_valid_by_sensor = {}
+        for sensor_name in ("temperature", "vibration", "rpm"):
+            readings, latest_valid = extract_ordered_channel_series(
+                motor_rows,
+                sensor_name,
+                plausibility_bounds=q_limits.get(sensor_name),
+            )
+            payload[sensor_name] = readings
+            latest_valid_by_sensor[sensor_name] = latest_valid
+        result = analyze_motor(
             payload,
             print_report=False,
-            data_quality=motor_quality_map.get(motor_id),
+            data_quality=motor_q,
+        )
+        analyses[motor_id] = apply_latest_validity_overrides(
+            result, latest_valid_by_sensor, data_quality=motor_q
         )
     return analyses
 

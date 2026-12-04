@@ -623,6 +623,7 @@ def _classify_urgency_and_pattern(
     recovered_persistent_sensors,
     worsening_sensors,
     historical_anomaly_count,
+    any_drift_paused=False,
 ):
     """Apply explicit deterministic precedence rules to determine urgency & pattern."""
     is_trusted = quality_meta["is_analysis_trusted"]
@@ -726,11 +727,17 @@ def _classify_urgency_and_pattern(
     ):
         return URGENCY_PRIORITY_INSPECTION, URGENCY_LEVEL_ORDER[URGENCY_PRIORITY_INSPECTION], base_pattern
 
-    # Precedence 4: Elevated Watchlist (conservative: unavailable reading_count or malformed persistence cannot grant Routine Monitoring)
+    # Precedence 4: Elevated Watchlist (conservative: unavailable reading_count, malformed persistence, or paused baseline drift cannot grant Routine Monitoring)
     if overall_status == "Normal" and (
-        hist_cnt >= 1 or quality_category == "Fair" or reading_count is None or has_persistence_metadata_issue
+        hist_cnt >= 1
+        or quality_category == "Fair"
+        or reading_count is None
+        or has_persistence_metadata_issue
+        or any_drift_paused
     ):
-        if base_pattern == "routine_stable" and has_persistence_metadata_issue:
+        if base_pattern == "routine_stable" and any_drift_paused:
+            watchlist_pattern = "baseline_drift_paused"
+        elif base_pattern == "routine_stable" and has_persistence_metadata_issue:
             watchlist_pattern = "inconsistent_persistence_metadata"
         elif base_pattern == "routine_stable" and reading_count is None:
             watchlist_pattern = "reading_count_unavailable"
@@ -1219,6 +1226,48 @@ def _build_inspection_checklist(
     return checklist
 
 
+def _has_timestamp_integrity_failure(hist, data_quality, analysis):
+    """Evaluate timestamp integrity across history, data_quality, and analysis.
+
+    Fails closed on any explicit integrity failure flag, malformed timestamp_integrity
+    entry, or missing integrity_passed when timestamp_integrity metadata is present
+    and no authoritative source establishes integrity_passed is True.
+    """
+    containers = [
+        _as_dict(hist),
+        _as_dict(data_quality),
+        _as_dict(_as_dict(analysis).get("data_quality")),
+    ]
+    present_dicts = []
+    for container in containers:
+        if "timestamp_integrity" not in container:
+            continue
+        raw_ti = container.get("timestamp_integrity")
+        if not isinstance(raw_ti, dict) or not raw_ti:
+            return True
+        present_dicts.append(raw_ti)
+
+    if not present_dicts:
+        return False
+
+    has_authoritative_pass = False
+    for ti in present_dicts:
+        if (
+            ti.get("integrity_passed") is False
+            or ti.get("latest_arrival_valid") is False
+            or ti.get("all_invalid") is True
+            or ti.get("has_ambiguous_tz") is True
+            or ti.get("has_mixed_tz") is True
+            or ti.get("invalid_source_timezone") is True
+            or ti.get("latest_timestamp_conflicting") is True
+        ):
+            return True
+        if ti.get("integrity_passed") is True:
+            has_authoritative_pass = True
+
+    return not has_authoritative_pass
+
+
 def build_maintenance_decision(
     motor_analysis=None,
     history=None,
@@ -1247,6 +1296,13 @@ def build_maintenance_decision(
     sensor_results = _as_dict(analysis.get("sensor_results"))
     missing_expected_sensors = [s for s in KNOWN_SENSORS if s not in sensor_results]
     quality_meta = _resolve_quality_metadata(analysis, prio, data_quality)
+    dup_summary = _as_dict(hist.get("duplicate_summary"))
+    if (
+        _has_timestamp_integrity_failure(hist, data_quality, analysis)
+        or dup_summary.get("latest_timestamp_conflicting") is True
+    ):
+        quality_meta["is_analysis_trusted"] = False
+    any_drift_paused = bool(hist.get("any_drift_paused", False))
 
     anomaly_counts = _as_dict(hist.get("anomaly_counts_by_sensor"))
     has_total_anomalies_key = ("total_anomalies" in hist) or ("historical_anomaly_count" in prio)
@@ -1294,6 +1350,7 @@ def build_maintenance_decision(
         recovered_persistent_sensors=recovered_persistent_sensors,
         worsening_sensors=worsening_sensors,
         historical_anomaly_count=total_anomalies_parsed,
+        any_drift_paused=any_drift_paused,
     )
 
     conflicting_evidence = _build_conflicting_evidence(

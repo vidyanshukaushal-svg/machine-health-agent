@@ -10,8 +10,16 @@ import pandas as pd
 
 from src.anomaly_detection import detect_percentage_anomaly
 from src.motor_health import analyze_motor_health
-from src.persistence_detection import detect_persistent_warning
+from src.persistence_detection import (
+    UNKNOWN_PERSISTENCE_STATUSES,
+    detect_persistent_warning,
+)
 from src.sensor_analysis import calculate_average, calculate_percentage_deviation
+from src.timestamp_utils import (
+    _is_aware_datetime,
+    prepare_chronological_records,
+    safe_elapsed_seconds,
+)
 from src.trend_detection import analyze_channel_dynamics
 
 # Existing demonstration percentage thresholds (kept consistent with src.motor_analysis)
@@ -23,6 +31,22 @@ DEFAULT_THRESHOLDS = {
 
 TREND_MIN_READINGS = 4
 DEFAULT_PERSISTENCE_REQUIRED_COUNT = 3
+DEFAULT_MAX_UNKNOWN_GAP_RECORDS = 1
+DEFAULT_MAX_UNKNOWN_GAP_SECONDS = 1800.0
+
+DEFAULT_ADAPTIVE_BASELINE_CONFIG = {
+    "min_trusted_warmup_readings": 3,
+    "recovery_confirm_count": 2,
+    "adaptation_alpha": 0.10,
+    "max_step_adaptation_pct": 2.0,
+    "drift_warning_pct": 10.0,
+}
+
+DEFAULT_PLAUSIBILITY_LIMITS = {
+    "temperature": (-20.0, 200.0),
+    "vibration": (0.0, 50.0),
+    "rpm": (0.0, 10000.0),
+}
 
 
 def _parse_finite_float(item):
@@ -48,22 +72,32 @@ def _extract_valid_floats(values):
     return valid
 
 
-def _prepare_motor_dataframe(motor_df):
+def _prepare_motor_records(motor_df, source_timezone=None):
+    """Build chronologically ordered, duplicate-resolved records for a motor DataFrame."""
+    return prepare_chronological_records(motor_df, source_timezone=source_timezone)
+
+
+def _prepare_motor_dataframe(motor_df, source_timezone=None):
     """Copy, validate timestamps, and chronologically sort a motor DataFrame."""
-    if motor_df is None or not isinstance(motor_df, pd.DataFrame) or motor_df.empty:
-        return pd.DataFrame()
-    if "timestamp" not in motor_df.columns:
-        return pd.DataFrame()
-
-    work = motor_df.copy()
-    work["timestamp"] = pd.to_datetime(work["timestamp"], errors="coerce")
-    work = work.dropna(subset=["timestamp"])
-    if work.empty:
+    prep = _prepare_motor_records(motor_df, source_timezone=source_timezone)
+    ordered_records = prep["ordered_records"]
+    ts_meta = prep["timestamp_meta"]
+    if not ordered_records or ts_meta["all_invalid"] or ts_meta["has_mixed_tz"]:
         return pd.DataFrame()
 
-    # Use mergesort so duplicate timestamps keep their original arrival order
-    work = work.sort_values(by="timestamp", kind="mergesort").reset_index(drop=True)
-    return work
+    rows = []
+    for rec in ordered_records:
+        row_dict = {
+            "timestamp": rec["timestamp"],
+            "motor_id": rec["motor_id"],
+            "_is_conflicting_duplicate": rec.get("is_conflicting_duplicate", False),
+        }
+        for col, val in rec["sensors"].items():
+            row_dict[col] = val
+        for col, val in rec.get("trend_sensors", {}).items():
+            row_dict[f"_trend_{col}"] = val
+        rows.append(row_dict)
+    return pd.DataFrame(rows)
 
 
 def _valid_prefix_for_row(work, row_idx, sensor_name):
@@ -79,94 +113,278 @@ def _valid_prefix_for_row(work, row_idx, sensor_name):
     return _extract_valid_floats(raw_slice)
 
 
-def _scan_incremental_history(work, thresholds, include_status_history=True):
-    """Scan a chronologically prepared motor DataFrame in O(N) using running baselines.
+def _is_within_plausibility(val, bounds):
+    if bounds is None:
+        return True
+    low, high = bounds
+    if low is not None and val < float(low):
+        return False
+    if high is not None and val > float(high):
+        return False
+    return True
 
-    Uses left-to-right summation identical to Python's sum() so prior averages,
-    zero-baseline handling, rounded % deviations, and anomaly triggers match the
-    expanding-prefix baseline calculation bit-for-bit.
-    """
-    row_count = len(work)
-    if row_count == 0:
+
+def _merge_adaptive_config(adaptive_config):
+    cfg = dict(DEFAULT_ADAPTIVE_BASELINE_CONFIG)
+    if isinstance(adaptive_config, dict):
+        for key in cfg:
+            if key in adaptive_config and adaptive_config[key] is not None:
+                cfg[key] = adaptive_config[key]
+    return cfg
+
+
+def _new_sensor_baseline_state():
+    return {
+        "seeded": False,
+        "baseline_value": None,
+        "baseline_anchor": None,
+        "warmup_samples": [],
+        "confirmed_normal_count": 0,
+        "warmup_complete": False,
+        "in_recovery": False,
+        "recovery_confirm_streak": 0,
+        "recovery_unknown_gap_count": 0,
+        "last_recovery_ts": None,
+        "drift_paused": False,
+        "drift_pct": 0.0,
+    }
+
+
+def _compute_trust_state(state):
+    if state["drift_paused"]:
+        return "drift_paused"
+    if state["in_recovery"]:
+        return "recovering"
+    if not state["warmup_complete"]:
+        return "warming_up"
+    return "trusted"
+
+
+def _reset_recovery_streak(state):
+    state["recovery_confirm_streak"] = 0
+    state["recovery_unknown_gap_count"] = 0
+    state["last_recovery_ts"] = None
+
+
+def _handle_recovery_unknown_gap(state, curr_ts, has_ambiguous_tz, max_gap_records, max_gap_seconds):
+    if not state["in_recovery"]:
+        return
+    if state["recovery_confirm_streak"] == 0 or state["last_recovery_ts"] is None:
+        _reset_recovery_streak(state)
+        return
+    if curr_ts is None or has_ambiguous_tz:
+        _reset_recovery_streak(state)
+        return
+
+    dt = safe_elapsed_seconds(curr_ts, state["last_recovery_ts"])
+    if dt is None or dt <= 0.0 or dt > max_gap_seconds:
+        _reset_recovery_streak(state)
+        return
+
+    state["recovery_unknown_gap_count"] += 1
+    if state["recovery_unknown_gap_count"] > max_gap_records:
+        _reset_recovery_streak(state)
+
+
+def _handle_recovery_normal(state, curr_ts, has_ambiguous_tz, cfg, max_gap_seconds):
+    if curr_ts is None or has_ambiguous_tz or _is_aware_datetime(curr_ts) is None:
+        _reset_recovery_streak(state)
+        return
+
+    if state["last_recovery_ts"] is not None:
+        dt = safe_elapsed_seconds(curr_ts, state["last_recovery_ts"])
+        if dt is None or dt <= 0.0 or dt > max_gap_seconds:
+            _reset_recovery_streak(state)
+
+    state["recovery_confirm_streak"] += 1
+    state["recovery_unknown_gap_count"] = 0
+    state["last_recovery_ts"] = curr_ts
+
+    if state["recovery_confirm_streak"] >= int(cfg["recovery_confirm_count"]):
+        state["in_recovery"] = False
+
+
+def _apply_bounded_ema_update(state, val, cfg, review_ack):
+    alpha = float(cfg["adaptation_alpha"])
+    max_step_pct = float(cfg["max_step_adaptation_pct"])
+    drift_warning_pct = float(cfg["drift_warning_pct"])
+
+    base = state["baseline_value"]
+    raw_step = alpha * (val - base)
+    max_step = abs(base) * (max_step_pct / 100.0)
+    if max_step > 0.0:
+        step = max(-max_step, min(max_step, raw_step))
+    else:
+        step = 0.0
+    state["baseline_value"] = base + step
+
+    anchor = state["baseline_anchor"]
+    if anchor is not None and anchor != 0:
+        drift_pct = (abs(state["baseline_value"] - anchor) / abs(anchor)) * 100.0
+        state["drift_pct"] = round(drift_pct, 4)
+        if drift_pct >= drift_warning_pct:
+            if review_ack == "reanchor_from_next_warmup":
+                state["seeded"] = False
+                state["baseline_value"] = None
+                state["baseline_anchor"] = None
+                state["warmup_samples"] = []
+                state["confirmed_normal_count"] = 0
+                state["warmup_complete"] = False
+                state["drift_paused"] = False
+                state["drift_pct"] = 0.0
+            elif review_ack == "resume_existing_anchor":
+                state["drift_paused"] = False
+            else:
+                state["drift_paused"] = True
+
+
+def _resolve_review_ack(baseline_review_acknowledgment, sensor_name):
+    if isinstance(baseline_review_acknowledgment, str):
+        return baseline_review_acknowledgment
+    if isinstance(baseline_review_acknowledgment, dict):
+        if sensor_name in baseline_review_acknowledgment:
+            return baseline_review_acknowledgment[sensor_name]
+        return baseline_review_acknowledgment.get("action")
+    return None
+
+
+def _scan_incremental_history(
+    work,
+    thresholds,
+    include_status_history=True,
+    adaptive_config=None,
+    baseline_review_acknowledgment=None,
+    plausibility_limits=None,
+    has_ambiguous_tz=False,
+    max_unknown_gap_records=DEFAULT_MAX_UNKNOWN_GAP_RECORDS,
+    max_unknown_gap_seconds=DEFAULT_MAX_UNKNOWN_GAP_SECONDS,
+    return_baseline_state=False,
+):
+    """Scan a chronologically prepared motor DataFrame with Trusted Adaptive Baseline."""
+    if work is None or not isinstance(work, pd.DataFrame) or work.empty:
+        if return_baseline_state:
+            return [], [], {s: _new_sensor_baseline_state() for s in thresholds}
         return [], []
 
+    cfg = _merge_adaptive_config(adaptive_config)
+    limits = plausibility_limits if isinstance(plausibility_limits, dict) else DEFAULT_PLAUSIBILITY_LIMITS
+    row_count = len(work)
     timestamps = work["timestamp"].tolist()
     motor_ids = work["motor_id"].tolist() if "motor_id" in work.columns else None
+    conflicting_flags = (
+        work["_is_conflicting_duplicate"].tolist()
+        if "_is_conflicting_duplicate" in work.columns
+        else [False] * row_count
+    )
     sensor_specs = list(thresholds.items())
     sensor_columns = {
         sensor_name: (work[sensor_name].tolist() if sensor_name in work.columns else None)
         for sensor_name, _ in sensor_specs
     }
 
-    # Seed running sums with int 0 identically to Python sum() left-to-right accumulation
-    running_sums = {sensor_name: 0 for sensor_name, _ in sensor_specs}
-    valid_counts = {sensor_name: 0 for sensor_name, _ in sensor_specs}
-
+    sensor_states = {sensor_name: _new_sensor_baseline_state() for sensor_name, _ in sensor_specs}
     timeline = []
     status_history = [] if include_status_history else None
 
     for row_idx in range(row_count):
         timestamp = timestamps[row_idx]
         motor_id = motor_ids[row_idx] if motor_ids is not None else "Unknown Motor"
-
-        if row_idx == 0:
-            if include_status_history:
-                status_history.append(
-                    {
-                        "timestamp": timestamp,
-                        "overall_status": analyze_motor_health(
-                            {sensor_name: "Insufficient Data" for sensor_name, _ in sensor_specs}
-                        ),
-                        "sensor_results": {
-                            sensor_name: "Insufficient Data" for sensor_name, _ in sensor_specs
-                        },
-                    }
-                )
-            for sensor_name, _ in sensor_specs:
-                values = sensor_columns[sensor_name]
-                curr_val = _parse_finite_float(values[0]) if values is not None else None
-                if curr_val is not None:
-                    running_sums[sensor_name] = running_sums[sensor_name] + curr_val
-                    valid_counts[sensor_name] += 1
-            continue
+        is_conflicting_dup = bool(conflicting_flags[row_idx])
 
         row_sensor_results = {} if include_status_history else None
-        for sensor_name, threshold in sensor_specs:
-            values = sensor_columns[sensor_name]
-            curr_val = _parse_finite_float(values[row_idx]) if values is not None else None
-            if curr_val is None:
-                sensor_status = "Insufficient Data"
-            else:
-                prior_count = valid_counts[sensor_name]
-                if prior_count < 1:
-                    sensor_status = "Insufficient Data"
-                else:
-                    prior_avg = running_sums[sensor_name] / prior_count
-                    if prior_avg == 0:
-                        sensor_status = "Zero Baseline"
-                    else:
-                        deviation = curr_val - prior_avg
-                        pct_dev = round((abs(deviation) / abs(prior_avg)) * 100, 2)
-                        if pct_dev >= threshold:
-                            sensor_status = "Anomaly Detected"
-                            timeline.append(
-                                {
-                                    "timestamp": timestamp,
-                                    "motor_id": motor_id,
-                                    "sensor": sensor_name,
-                                    "reading": round(curr_val, 2),
-                                    "pct_deviation": pct_dev,
-                                    "threshold": threshold,
-                                }
-                            )
-                        else:
-                            sensor_status = "Normal Behaviour"
+        row_trust_states = {} if include_status_history else None
 
-                running_sums[sensor_name] = running_sums[sensor_name] + curr_val
-                valid_counts[sensor_name] += 1
+        for sensor_name, threshold in sensor_specs:
+            state = sensor_states[sensor_name]
+            values = sensor_columns[sensor_name]
+            raw_val = values[row_idx] if values is not None else None
+
+            if is_conflicting_dup:
+                _handle_recovery_unknown_gap(
+                    state, timestamp, has_ambiguous_tz, max_unknown_gap_records, max_unknown_gap_seconds
+                )
+                sensor_status = "Conflicting Duplicate"
+                trust_state = _compute_trust_state(state)
+            else:
+                curr_val = _parse_finite_float(raw_val)
+                is_plausible = (
+                    curr_val is not None
+                    and _is_within_plausibility(curr_val, limits.get(sensor_name))
+                )
+
+                if not state["seeded"]:
+                    if not is_plausible:
+                        sensor_status = "Insufficient Data"
+                    else:
+                        state["seeded"] = True
+                        state["baseline_value"] = curr_val
+                        state["baseline_anchor"] = None
+                        state["warmup_samples"] = []
+                        state["confirmed_normal_count"] = 0
+                        state["warmup_complete"] = False
+                        sensor_status = "Insufficient Data"
+                    trust_state = _compute_trust_state(state)
+                elif not is_plausible:
+                    _handle_recovery_unknown_gap(
+                        state, timestamp, has_ambiguous_tz, max_unknown_gap_records, max_unknown_gap_seconds
+                    )
+                    sensor_status = "Insufficient Data"
+                    trust_state = _compute_trust_state(state)
+                elif state["baseline_value"] == 0:
+                    _handle_recovery_unknown_gap(
+                        state, timestamp, has_ambiguous_tz, max_unknown_gap_records, max_unknown_gap_seconds
+                    )
+                    sensor_status = "Zero Baseline"
+                    trust_state = _compute_trust_state(state)
+                else:
+                    baseline_val = state["baseline_value"]
+                    deviation = curr_val - baseline_val
+                    pct_dev = round((abs(deviation) / abs(baseline_val)) * 100, 2)
+                    if pct_dev >= threshold:
+                        sensor_status = "Anomaly Detected"
+                        state["in_recovery"] = True
+                        _reset_recovery_streak(state)
+                        timeline.append(
+                            {
+                                "timestamp": timestamp,
+                                "motor_id": motor_id,
+                                "sensor": sensor_name,
+                                "reading": round(curr_val, 2),
+                                "pct_deviation": pct_dev,
+                                "threshold": threshold,
+                            }
+                        )
+                        trust_state = _compute_trust_state(state)
+                    else:
+                        sensor_status = "Normal Behaviour"
+                        was_trusted_before = _compute_trust_state(state) == "trusted"
+
+                        if not state["warmup_complete"]:
+                            state["warmup_samples"].append(curr_val)
+                            state["confirmed_normal_count"] += 1
+                            state["baseline_value"] = (
+                                sum(state["warmup_samples"]) / len(state["warmup_samples"])
+                            )
+                            if state["confirmed_normal_count"] >= int(cfg["min_trusted_warmup_readings"]):
+                                state["warmup_complete"] = True
+                                state["baseline_anchor"] = state["baseline_value"]
+
+                        if state["in_recovery"]:
+                            _handle_recovery_normal(
+                                state, timestamp, has_ambiguous_tz, cfg, max_unknown_gap_seconds
+                            )
+
+                        trust_state = _compute_trust_state(state)
+                        if was_trusted_before and trust_state == "trusted" and not state["drift_paused"]:
+                            review_ack = _resolve_review_ack(
+                                baseline_review_acknowledgment, sensor_name
+                            )
+                            _apply_bounded_ema_update(state, curr_val, cfg, review_ack)
+                            trust_state = _compute_trust_state(state)
 
             if include_status_history:
                 row_sensor_results[sensor_name] = sensor_status
+                row_trust_states[sensor_name] = trust_state
 
         if include_status_history:
             status_history.append(
@@ -174,9 +392,12 @@ def _scan_incremental_history(work, thresholds, include_status_history=True):
                     "timestamp": timestamp,
                     "overall_status": analyze_motor_health(row_sensor_results),
                     "sensor_results": row_sensor_results,
+                    "sensor_trust_states": row_trust_states,
                 }
             )
 
+    if return_baseline_state:
+        return timeline, (status_history if status_history is not None else []), sensor_states
     return timeline, (status_history if status_history is not None else [])
 
 
@@ -289,17 +510,36 @@ def assess_sensor_trend(readings, sensor_name, tolerance=0.05):
     }
 
 
-def analyze_motor_history(df, motor_id, thresholds=None):
-    """Compute historical anomaly timeline, trends, counts, and status progression."""
+def analyze_motor_history(
+    df,
+    motor_id,
+    thresholds=None,
+    source_timezone=None,
+    adaptive_config=None,
+    baseline_review_acknowledgment=None,
+    plausibility_limits=None,
+):
+    """Compute historical anomaly timeline, trends, counts, baseline state, and status progression."""
     active_thresholds = thresholds if isinstance(thresholds, dict) else DEFAULT_THRESHOLDS
 
     if df is None or not isinstance(df, pd.DataFrame) or df.empty or "motor_id" not in df.columns:
+        prep = _prepare_motor_records(pd.DataFrame(), source_timezone=source_timezone)
         motor_df = pd.DataFrame()
     else:
-        motor_df = _prepare_motor_dataframe(df[df["motor_id"] == motor_id])
+        filtered = df[df["motor_id"] == motor_id]
+        prep = _prepare_motor_records(filtered, source_timezone=source_timezone)
+        motor_df = _prepare_motor_dataframe(filtered, source_timezone=source_timezone)
 
-    timeline, status_history = _scan_incremental_history(
-        motor_df, active_thresholds, include_status_history=True
+    ts_meta = prep["timestamp_meta"]
+    timeline, status_history, sensor_states = _scan_incremental_history(
+        motor_df,
+        active_thresholds,
+        include_status_history=True,
+        adaptive_config=adaptive_config,
+        baseline_review_acknowledgment=baseline_review_acknowledgment,
+        plausibility_limits=plausibility_limits,
+        has_ambiguous_tz=ts_meta["has_ambiguous_tz"],
+        return_baseline_state=True,
     )
 
     anomaly_counts_by_sensor = {sensor: 0 for sensor in active_thresholds}
@@ -309,8 +549,48 @@ def analyze_motor_history(df, motor_id, thresholds=None):
 
     sensor_trends = {}
     for sensor in active_thresholds:
-        readings = motor_df[sensor].tolist() if sensor in motor_df.columns else []
+        trend_col = f"_trend_{sensor}"
+        if trend_col in motor_df.columns:
+            readings = motor_df[trend_col].tolist()
+        elif sensor in motor_df.columns:
+            readings = motor_df[sensor].tolist()
+        else:
+            readings = []
         sensor_trends[sensor] = assess_sensor_trend(readings, sensor)
+
+    baseline_state = {}
+    any_drift_paused = False
+    any_baseline_untrusted = False
+    for sensor, state in sensor_states.items():
+        trust_state = _compute_trust_state(state)
+        if state["drift_paused"]:
+            any_drift_paused = True
+        if trust_state != "trusted":
+            any_baseline_untrusted = True
+        baseline_state[sensor] = {
+            "seeded": state["seeded"],
+            "baseline_value": round(state["baseline_value"], 4) if state["baseline_value"] is not None else None,
+            "baseline_anchor": round(state["baseline_anchor"], 4) if state["baseline_anchor"] is not None else None,
+            "confirmed_normal_count": state["confirmed_normal_count"],
+            "warmup_complete": state["warmup_complete"],
+            "in_recovery": state["in_recovery"],
+            "recovery_confirm_streak": state["recovery_confirm_streak"],
+            "recovery_unknown_gap_count": state["recovery_unknown_gap_count"],
+            "drift_paused": state["drift_paused"],
+            "drift_pct": state["drift_pct"],
+            "baseline_trust_state": trust_state,
+        }
+
+    ts_integrity_out = dict(ts_meta)
+    ts_integrity_out["latest_timestamp_conflicting"] = prep["latest_timestamp_conflicting"]
+    ts_integrity_out["integrity_passed"] = not (
+        ts_meta["all_invalid"]
+        or (not ts_meta["latest_arrival_valid"])
+        or ts_meta["has_ambiguous_tz"]
+        or ts_meta["has_mixed_tz"]
+        or ts_meta["invalid_source_timezone"]
+        or prep["latest_timestamp_conflicting"]
+    )
 
     return {
         "motor_id": motor_id,
@@ -320,6 +600,15 @@ def analyze_motor_history(df, motor_id, thresholds=None):
         "total_anomalies": len(timeline),
         "sensor_trends": sensor_trends,
         "status_history": status_history,
+        "baseline_state": baseline_state,
+        "any_drift_paused": any_drift_paused,
+        "any_baseline_untrusted": any_baseline_untrusted,
+        "timestamp_integrity": ts_integrity_out,
+        "duplicate_summary": {
+            "exact_duplicate_count": prep["exact_duplicate_count"],
+            "conflicting_duplicate_groups": prep["conflicting_duplicate_groups"],
+            "latest_timestamp_conflicting": prep["latest_timestamp_conflicting"],
+        },
     }
 
 
@@ -334,7 +623,21 @@ def analyze_motor_trend_dynamics(df, motor_id, thresholds=None):
     if df is None or not isinstance(df, pd.DataFrame) or df.empty or "motor_id" not in df.columns:
         motor_df = pd.DataFrame()
     else:
-        motor_df = _prepare_motor_dataframe(df[df["motor_id"] == motor_id])
+        filtered = df[df["motor_id"] == motor_id].copy()
+        if "timestamp" in filtered.columns and not filtered.empty:
+            from src.timestamp_utils import normalize_timestamp_sequence
+
+            ts_meta = normalize_timestamp_sequence(filtered["timestamp"].tolist())
+            filtered["_norm_ts"] = ts_meta["timestamps"]
+            filtered = filtered.dropna(subset=["_norm_ts"])
+            if not filtered.empty and not ts_meta["has_mixed_tz"]:
+                filtered = filtered.sort_values(by="_norm_ts", kind="mergesort").reset_index(drop=True)
+                filtered["timestamp"] = filtered["_norm_ts"]
+                motor_df = filtered.drop(columns=["_norm_ts"])
+            else:
+                motor_df = pd.DataFrame()
+        else:
+            motor_df = pd.DataFrame()
 
     timestamps = motor_df["timestamp"].tolist() if "timestamp" in motor_df.columns else None
     channel_dynamics = {}
@@ -360,6 +663,8 @@ def assess_persistence_from_history(
     history,
     required_count=DEFAULT_PERSISTENCE_REQUIRED_COUNT,
     thresholds=None,
+    max_unknown_gap=DEFAULT_MAX_UNKNOWN_GAP_RECORDS,
+    max_unknown_gap_seconds=DEFAULT_MAX_UNKNOWN_GAP_SECONDS,
 ):
     """Track consecutive 'Anomaly Detected' streaks independently per sensor from history."""
     req_count = _validate_required_persistence_count(required_count)
@@ -375,6 +680,12 @@ def assess_persistence_from_history(
     except (TypeError, ValueError):
         reading_count = len(status_entries)
 
+    entry_timestamps = [
+        entry.get("timestamp") if isinstance(entry, dict) else None
+        for entry in status_entries
+    ]
+    has_any_timestamps = any(_is_aware_datetime(ts) is not None for ts in entry_timestamps)
+
     sensor_persistence = {}
     persistent_sensors = []
 
@@ -382,20 +693,64 @@ def assess_persistence_from_history(
         sensor_statuses = []
         current_streak = 0
         max_streak = 0
+        unknown_gap_count = 0
+        last_anomaly_ts = None
 
-        for entry in status_entries:
+        for idx, entry in enumerate(status_entries):
             sensor_results = entry.get("sensor_results") if isinstance(entry, dict) else None
             status_val = sensor_results.get(sensor) if isinstance(sensor_results, dict) else None
             sensor_statuses.append(status_val)
+            curr_ts = entry_timestamps[idx]
 
             if status_val == "Anomaly Detected":
+                if has_any_timestamps:
+                    if _is_aware_datetime(curr_ts) is None:
+                        current_streak = 0
+                        unknown_gap_count = 0
+                        last_anomaly_ts = None
+                        continue
+                    if last_anomaly_ts is not None:
+                        dt = safe_elapsed_seconds(curr_ts, last_anomaly_ts)
+                        if dt is None or dt <= 0.0 or dt > max_unknown_gap_seconds:
+                            current_streak = 0
+                            unknown_gap_count = 0
+                            last_anomaly_ts = None
                 current_streak += 1
+                unknown_gap_count = 0
+                last_anomaly_ts = curr_ts if has_any_timestamps else None
                 if current_streak > max_streak:
                     max_streak = current_streak
+            elif max_unknown_gap > 0 and status_val in UNKNOWN_PERSISTENCE_STATUSES:
+                if current_streak == 0:
+                    unknown_gap_count = 0
+                    last_anomaly_ts = None
+                else:
+                    unknown_gap_count += 1
+                    gap_exceeded = unknown_gap_count > max_unknown_gap
+                    ts_invalid = False
+                    if has_any_timestamps:
+                        if _is_aware_datetime(curr_ts) is None or last_anomaly_ts is None:
+                            ts_invalid = True
+                        else:
+                            dt = safe_elapsed_seconds(curr_ts, last_anomaly_ts)
+                            if dt is None or dt <= 0.0 or dt > max_unknown_gap_seconds:
+                                ts_invalid = True
+                    if gap_exceeded or ts_invalid:
+                        current_streak = 0
+                        unknown_gap_count = 0
+                        last_anomaly_ts = None
             else:
                 current_streak = 0
+                unknown_gap_count = 0
+                last_anomaly_ts = None
 
-        verdict = detect_persistent_warning(sensor_statuses, required_count=req_count)
+        verdict = detect_persistent_warning(
+            sensor_statuses,
+            required_count=req_count,
+            timestamps=(entry_timestamps if has_any_timestamps else None),
+            max_unknown_gap=max_unknown_gap,
+            max_unknown_gap_seconds=max_unknown_gap_seconds,
+        )
         is_persistent = verdict == "Persistent Warning"
         if is_persistent:
             persistent_sensors.append(sensor)

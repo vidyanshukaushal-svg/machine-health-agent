@@ -49,9 +49,9 @@ class TestHistoricalPersistence(unittest.TestCase):
         self.assertEqual(t1["max_consecutive_anomalies"], 1)
         self.assertEqual(t1["current_consecutive_anomalies"], 0)
 
-        # Row 0 = 60.0; row 1 = 80.0 (+33.33%), row 2 = 85.0 (vs prior 70.0 -> +21.43%), row 3 = 75.0 (normal) -> 2 consecutive
+        # Row 0 = 60.0 (seed); row 1 = 80.0 (+33.33%), row 2 = 85.0 (+41.67%), row 3 = 62.0 (normal) -> 2 consecutive
         two_anom = self._make_df(
-            ts4, "M1", [60.0, 80.0, 85.0, 75.0], [2.0, 2.0, 2.0, 2.0], [1450, 1450, 1450, 1450]
+            ts4, "M1", [60.0, 80.0, 85.0, 62.0], [2.0, 2.0, 2.0, 2.0], [1450, 1450, 1450, 1450]
         )
         p2 = analyze_motor_persistence(two_anom, "M1")
         t2 = p2["sensor_persistence"]["temperature"]
@@ -75,12 +75,12 @@ class TestHistoricalPersistence(unittest.TestCase):
         self.assertEqual(p3["overall_persistence_status"], "Persistent Warning")
 
     def test_counter_reset_and_historical_max_vs_current_trailing_streak(self):
-        # Escalate for 3 readings (rows 1,2,3 -> max=3), reset cleanly at row 4, then 1 anomaly at row 5
+        # Escalate for 3 readings (rows 1,2,3 -> max=3), reset cleanly at row 4 (62.0), then 1 anomaly at row 5
         ts6 = pd.date_range("2026-11-30 08:00:00", periods=6, freq="10min")
         df = self._make_df(
             ts6,
             "M_REC",
-            [60.0, 80.0, 95.0, 115.0, 85.0, 110.0],
+            [60.0, 80.0, 95.0, 115.0, 62.0, 110.0],
             [2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
             [1450, 1450, 1450, 1450, 1450, 1450],
         )
@@ -115,7 +115,7 @@ class TestHistoricalPersistence(unittest.TestCase):
             [2.0, 2.0, 3.2, 2.1, 3.8],
             [1450, 1450, 1450, 1450, 1450],
         )
-        # Motor_B has 3 consecutive vibration anomalies (rows 1,2,3) then row 4=3.5 (vs prior 3.45 -> Normal)
+        # Motor_B has 4 consecutive vibration anomalies (rows 1..4) under Trusted Adaptive Baseline
         df_b = self._make_df(
             ts5,
             "Motor_B",
@@ -134,13 +134,27 @@ class TestHistoricalPersistence(unittest.TestCase):
         pb = analyze_motor_persistence(combined, "Motor_B")
         self.assertTrue(pb["has_persistent_warning"])
         self.assertEqual(pb["persistent_sensors"], ["vibration"])
-        self.assertEqual(pb["sensor_persistence"]["vibration"]["max_consecutive_anomalies"], 3)
-        self.assertEqual(pb["sensor_persistence"]["vibration"]["current_consecutive_anomalies"], 0)
+        self.assertEqual(pb["sensor_persistence"]["vibration"]["max_consecutive_anomalies"], 4)
+        self.assertEqual(pb["sensor_persistence"]["vibration"]["current_consecutive_anomalies"], 4)
         self.assertEqual(pb["sensor_persistence"]["temperature"]["max_consecutive_anomalies"], 0)
+
+        # Separate recovery scenario: 3 consecutive anomalies followed by genuine normal recovery (2.0, 2.05)
+        ts6 = pd.date_range("2026-11-30 08:00:00", periods=6, freq="10min")
+        df_b_rec = self._make_df(
+            ts6,
+            "Motor_B_Rec",
+            [60.0, 60.0, 60.0, 60.0, 60.0, 60.0],
+            [2.0, 3.0, 3.8, 5.0, 2.0, 2.05],
+            [1450, 1450, 1450, 1450, 1450, 1450],
+        )
+        pb_rec = analyze_motor_persistence(df_b_rec, "Motor_B_Rec")
+        self.assertTrue(pb_rec["has_persistent_warning"])
+        self.assertEqual(pb_rec["sensor_persistence"]["vibration"]["max_consecutive_anomalies"], 3)
+        self.assertEqual(pb_rec["sensor_persistence"]["vibration"]["current_consecutive_anomalies"], 0)
 
     def test_missing_invalid_and_zero_baseline_readings_reset_counters(self):
         ts5 = pd.date_range("2026-11-30 08:00:00", periods=5, freq="10min")
-        # Row 1 & 2 = Anomaly; Row 3 = "ERR" (Insufficient Data) resets counter; Row 4 = Anomaly -> max 2
+        # Row 1 & 2 = Anomaly; Row 3 = 1 "ERR" preserves streak (max_unknown_gap_records=1); Row 4 = Anomaly -> Persistent Warning (3)
         df_dirty = self._make_df(
             ts5,
             "M_DIRTY",
@@ -150,20 +164,35 @@ class TestHistoricalPersistence(unittest.TestCase):
         )
         res = analyze_motor_persistence(df_dirty, "M_DIRTY")
         t_res = res["sensor_persistence"]["temperature"]
-        self.assertEqual(t_res["status"], "No Persistent Warning")
-        self.assertEqual(t_res["max_consecutive_anomalies"], 2)
-        self.assertEqual(t_res["current_consecutive_anomalies"], 1)
+        self.assertEqual(t_res["status"], "Persistent Warning")
+        self.assertEqual(t_res["max_consecutive_anomalies"], 3)
+        self.assertEqual(t_res["current_consecutive_anomalies"], 3)
 
-        # Row 2 NaN resets vibration counter -> only rows 3,4 are consecutive after NaN -> max 2
+        # Two consecutive "ERR" packets reset persistence streak
+        ts6 = pd.date_range("2026-11-30 08:00:00", periods=6, freq="10min")
+        df_two_err = self._make_df(
+            ts6,
+            "M_TWO_ERR",
+            [60.0, 80.0, 95.0, "ERR", "ERR", 110.0],
+            [2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+            [1450, 1450, 1450, 1450, 1450, 1450],
+        )
+        res_two_err = analyze_motor_persistence(df_two_err, "M_TWO_ERR")
+        t_two = res_two_err["sensor_persistence"]["temperature"]
+        self.assertEqual(t_two["status"], "No Persistent Warning")
+        self.assertEqual(t_two["max_consecutive_anomalies"], 2)
+        self.assertEqual(t_two["current_consecutive_anomalies"], 1)
+
+        # Row 2 NaN preserves 1-gap vibration streak across 3.0 -> NaN -> 3.8 -> 5.0
         v_res = res["sensor_persistence"]["vibration"]
-        self.assertEqual(v_res["status"], "No Persistent Warning")
-        self.assertEqual(v_res["max_consecutive_anomalies"], 2)
-        self.assertEqual(v_res["current_consecutive_anomalies"], 2)
+        self.assertEqual(v_res["status"], "Persistent Warning")
+        self.assertEqual(v_res["max_consecutive_anomalies"], 3)
+        self.assertEqual(v_res["current_consecutive_anomalies"], 3)
 
-        # Row 3 RPM has Zero Baseline -> never counts as Anomaly Detected
+        # Rows 1..4 RPM have Zero Baseline -> never updates baseline or counts as Anomaly Detected
         r_res = res["sensor_persistence"]["rpm"]
         self.assertEqual(r_res["status"], "No Persistent Warning")
-        self.assertEqual(r_res["max_consecutive_anomalies"], 1)
+        self.assertEqual(r_res["max_consecutive_anomalies"], 0)
 
     def test_chronological_ordering_before_streak_detection(self):
         # Scrambled timestamps: chronological temperatures are 60 -> 80 -> 95 -> 115 (3 consecutive anomalies)
@@ -229,6 +258,11 @@ class TestHistoricalPersistence(unittest.TestCase):
             "total_anomalies",
             "sensor_trends",
             "status_history",
+            "baseline_state",
+            "any_drift_paused",
+            "any_baseline_untrusted",
+            "timestamp_integrity",
+            "duplicate_summary",
         }
 
         for motor_id in ("Motor_01", "Motor_02", "Motor_03"):
@@ -246,14 +280,14 @@ class TestHistoricalPersistence(unittest.TestCase):
         self.assertEqual(p1["sensor_persistence"]["temperature"]["max_consecutive_anomalies"], 0)
         self.assertEqual(p1["sensor_persistence"]["vibration"]["max_consecutive_anomalies"], 0)
 
-        # Motor_02: 5 consecutive temperature anomalies (08:50..09:30), 8 consecutive vibration anomalies (08:20..09:30)
+        # Motor_02: 4 consecutive temperature anomalies (09:00..09:30), 7 consecutive vibration anomalies (08:30..09:30) under Trusted Adaptive Baseline
         p2 = analyze_motor_persistence(df, "Motor_02")
         self.assertTrue(p2["has_persistent_warning"])
         self.assertEqual(p2["persistent_sensors"], ["temperature", "vibration"])
-        self.assertEqual(p2["sensor_persistence"]["temperature"]["max_consecutive_anomalies"], 5)
-        self.assertEqual(p2["sensor_persistence"]["temperature"]["current_consecutive_anomalies"], 5)
-        self.assertEqual(p2["sensor_persistence"]["vibration"]["max_consecutive_anomalies"], 8)
-        self.assertEqual(p2["sensor_persistence"]["vibration"]["current_consecutive_anomalies"], 8)
+        self.assertEqual(p2["sensor_persistence"]["temperature"]["max_consecutive_anomalies"], 4)
+        self.assertEqual(p2["sensor_persistence"]["temperature"]["current_consecutive_anomalies"], 4)
+        self.assertEqual(p2["sensor_persistence"]["vibration"]["max_consecutive_anomalies"], 7)
+        self.assertEqual(p2["sensor_persistence"]["vibration"]["current_consecutive_anomalies"], 7)
         self.assertEqual(p2["sensor_persistence"]["rpm"]["status"], "No Persistent Warning")
 
         # Motor_03: 2 consecutive vibration anomalies (09:20, 09:30) -> below required_count=3
