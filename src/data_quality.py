@@ -62,6 +62,8 @@ DEFAULT_QUALITY_CONFIG = {
         "vibration": 2.0,
         "rpm": 100.0,
     },
+    # Maximum consecutive points in a reverting in-bounds glitch burst
+    "max_spike_burst_length": 3,
     # Independently configurable staleness / gap parameters
     "expected_sampling_interval_seconds": 600.0,
     "enable_gap_check": True,
@@ -349,18 +351,20 @@ def _build_chronological_valid_series(parsed_rows):
     return list(parsed_rows)
 
 
-def _check_plausibility(ordered_rows, config):
+def _check_plausibility(ordered_rows, config, conflicting_timestamps=None):
     """Flag physically implausible numeric values without altering or dropping them."""
     limits = config["plausibility_limits"]
+    conflicting_set = set(conflicting_timestamps or ())
     implausible_items = []
     plausible_series_by_sensor = {sensor: [] for sensor in NUMERIC_COLUMNS}
 
-    for rec in ordered_rows:
+    for ordered_pos, rec in enumerate(ordered_rows):
         ts_str = (
             rec["timestamp"].strftime("%Y-%m-%d %H:%M:%S")
             if rec["timestamp"] is not None
             else rec["raw_timestamp"]
         )
+        is_conflicting_ts = bool(ts_str is not None and ts_str in conflicting_set)
         for sensor in NUMERIC_COLUMNS:
             val = rec["sensors"].get(sensor)
             if val is None:
@@ -372,6 +376,7 @@ def _check_plausibility(ordered_rows, config):
                     implausible_items.append(
                         {
                             "row_index": rec["row_index"],
+                            "row_position": rec["row_position"],
                             "timestamp": ts_str,
                             "sensor": sensor,
                             "raw_value": rec["raw_sensors"].get(sensor),
@@ -389,6 +394,9 @@ def _check_plausibility(ordered_rows, config):
             plausible_series_by_sensor[sensor].append(
                 {
                     "row_index": rec["row_index"],
+                    "row_position": rec["row_position"],
+                    "ordered_pos": ordered_pos,
+                    "is_conflicting": is_conflicting_ts,
                     "timestamp": rec["timestamp"],
                     "timestamp_str": ts_str,
                     "value": val,
@@ -399,14 +407,16 @@ def _check_plausibility(ordered_rows, config):
     return implausible_items, plausible_series_by_sensor
 
 
-def _check_sudden_spikes(plausible_series_by_sensor, config):
-    """Detect isolated transient spikes that jump sharply and immediately revert.
+def _check_sudden_spikes(plausible_series_by_sensor, config, timestamp_integrity_passed=True):
+    """Detect isolated transient spikes and bounded reverting bursts.
 
-    Sustained ramps or latest fault escalations are intentionally NOT classified as
-    glitch spikes. Flagged spikes are marked suspicious—never confirmed sensor failure.
+    Sustained ramps, step changes, or latest fault escalations are intentionally NOT
+    classified as glitch spikes. Flagged spikes are marked suspicious—never confirmed
+    sensor failure.
     """
     pct_limits = config["spike_thresholds_pct"]
     min_abs_limits = config["spike_min_absolute_delta"]
+    max_burst_len = int(config.get("max_spike_burst_length", 3))
     spikes = []
 
     for sensor, points in plausible_series_by_sensor.items():
@@ -415,7 +425,9 @@ def _check_sudden_spikes(plausible_series_by_sensor, config):
 
         pct_threshold = float(pct_limits.get(sensor, 30.0))
         min_delta = float(min_abs_limits.get(sensor, 0.0))
+        flagged_indices = set()
 
+        # Pass 1: Existing 1-step isolated transient spike detector
         for idx in range(1, len(points) - 1):
             prev_val = points[idx - 1]["value"]
             curr_val = points[idx]["value"]
@@ -437,9 +449,11 @@ def _check_sudden_spikes(plausible_series_by_sensor, config):
             if pct_dev is None or pct_dev < pct_threshold:
                 continue
 
+            flagged_indices.add(idx)
             spikes.append(
                 {
                     "row_index": points[idx]["row_index"],
+                    "row_position": points[idx]["row_position"],
                     "timestamp": points[idx]["timestamp_str"],
                     "sensor": sensor,
                     "raw_value": points[idx]["raw_value"],
@@ -454,6 +468,92 @@ def _check_sudden_spikes(plausible_series_by_sensor, config):
                     ),
                 }
             )
+
+        # Pass 2: Bounded reverting burst detector (2..max_burst_len consecutive points)
+        if timestamp_integrity_passed is True and max_burst_len >= 2 and len(points) >= 4:
+            start = 1
+            while start <= len(points) - 3:
+                if start in flagged_indices:
+                    start += 1
+                    continue
+
+                matched = False
+                max_len = min(max_burst_len, len(points) - 1 - start)
+                for burst_len in range(max_len, 1, -1):
+                    end = start + burst_len - 1
+                    if any(k in flagged_indices for k in range(start - 1, end + 2)):
+                        continue
+
+                    expected_pos = list(
+                        range(
+                            points[start - 1]["ordered_pos"],
+                            points[end + 1]["ordered_pos"] + 1,
+                        )
+                    )
+                    actual_pos = [
+                        points[k]["ordered_pos"] for k in range(start - 1, end + 2)
+                    ]
+                    if actual_pos != expected_pos:
+                        continue
+                    if any(points[k].get("is_conflicting") for k in range(start - 1, end + 2)):
+                        continue
+
+                    pre_val = points[start - 1]["value"]
+                    post_val = points[end + 1]["value"]
+                    neighbor_avg = calculate_average([pre_val, post_val])
+                    neighbor_spread = abs(post_val - pre_val)
+
+                    coherent = True
+                    max_pct_dev = 0.0
+                    for k in range(start, end + 1):
+                        val_k = points[k]["value"]
+                        dp = val_k - pre_val
+                        dn = val_k - post_val
+                        if dp * dn <= 0:
+                            coherent = False
+                            break
+                        min_jump = min(abs(dp), abs(dn))
+                        if min_jump < min_delta or neighbor_spread >= min_jump:
+                            coherent = False
+                            break
+                        pct_dev = calculate_percentage_deviation([neighbor_avg, val_k])
+                        if pct_dev is None or pct_dev < pct_threshold:
+                            coherent = False
+                            break
+                        if pct_dev > max_pct_dev:
+                            max_pct_dev = pct_dev
+
+                    if coherent:
+                        for k in range(start, end + 1):
+                            flagged_indices.add(k)
+                        burst_vals = [points[k]["value"] for k in range(start, end + 1)]
+                        spikes.append(
+                            {
+                                "row_index": points[start]["row_index"],
+                                "row_indices": [points[k]["row_index"] for k in range(start, end + 1)],
+                                "row_position": points[start]["row_position"],
+                                "row_positions": [points[k]["row_position"] for k in range(start, end + 1)],
+                                "burst_length": burst_len,
+                                "timestamp": points[start]["timestamp_str"],
+                                "sensor": sensor,
+                                "raw_value": points[start]["raw_value"],
+                                "numeric_value": burst_vals[0],
+                                "neighbor_average": round(neighbor_avg, 4),
+                                "percentage_deviation_from_neighbors": round(max_pct_dev, 2),
+                                "classification": "suspected_spike_burst",
+                                "detail": (
+                                    f"Suspected {burst_len}-point transient burst in {sensor} "
+                                    f"({burst_vals} vs neighbor avg {round(neighbor_avg, 2)}, "
+                                    f"up to {round(max_pct_dev, 1)}% shift) — "
+                                    "verify sensor wiring/transient event (not a confirmed failure)."
+                                ),
+                            }
+                        )
+                        start = end + 1
+                        matched = True
+                        break
+                if not matched:
+                    start += 1
 
     return spikes
 
@@ -762,11 +862,6 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
     ts_meta = audit["timestamp_meta"]
     dup_info = _check_duplicates(audit["parsed_rows"])
     ordered_rows = _build_chronological_valid_series(audit["parsed_rows"])
-    implausible_items, plausible_series = _check_plausibility(ordered_rows, active_config)
-    spike_items = _check_sudden_spikes(plausible_series, active_config)
-    flatline_items = _check_flatlines(plausible_series, active_config)
-    stale_info = _check_staleness(ordered_rows, active_config, reference_time)
-
     valid_ts_count = ts_meta["valid_count"]
     conflicting_ts_strs = {
         item["timestamp"] for item in dup_info["duplicate_timestamps"]
@@ -782,9 +877,22 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
     timestamp_integrity_failed = bool(
         (not ts_meta["latest_arrival_valid"])
         or ts_meta["all_invalid"]
+        or ts_meta["has_mixed_tz"]
         or ts_meta["has_ambiguous_tz"]
+        or ts_meta["invalid_source_timezone"]
         or latest_timestamp_conflicting
     )
+
+    implausible_items, plausible_series = _check_plausibility(
+        ordered_rows, active_config, conflicting_timestamps=conflicting_ts_strs
+    )
+    spike_items = _check_sudden_spikes(
+        plausible_series,
+        active_config,
+        timestamp_integrity_passed=not timestamp_integrity_failed,
+    )
+    flatline_items = _check_flatlines(plausible_series, active_config)
+    stale_info = _check_staleness(ordered_rows, active_config, reference_time)
     usable_channels = sum(
         1 for sensor in NUMERIC_COLUMNS if len(plausible_series.get(sensor, [])) >= 2
     )

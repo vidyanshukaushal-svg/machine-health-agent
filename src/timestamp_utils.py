@@ -263,6 +263,8 @@ def prepare_chronological_records(
                 "tz_mode": "invalid",
                 "valid_count": 0,
                 "total_count": 0,
+                "latest_timestamp_conflicting": False,
+                "integrity_passed": False,
             },
         }
 
@@ -283,6 +285,8 @@ def prepare_chronological_records(
                 "tz_mode": "invalid",
                 "valid_count": 0,
                 "total_count": len(df),
+                "latest_timestamp_conflicting": False,
+                "integrity_passed": False,
             },
         }
 
@@ -377,6 +381,17 @@ def prepare_chronological_records(
                     "trend_sensors": trend_sensors,
                 }
             )
+
+    ts_meta["latest_timestamp_conflicting"] = latest_timestamp_conflicting
+    ts_meta["integrity_passed"] = bool(
+        ordered_records
+        and ts_meta["latest_arrival_valid"]
+        and (not ts_meta["all_invalid"])
+        and (not ts_meta["has_mixed_tz"])
+        and (not ts_meta["has_ambiguous_tz"])
+        and (not ts_meta["invalid_source_timezone"])
+        and (not latest_timestamp_conflicting)
+    )
 
     return {
         "ordered_records": ordered_records,

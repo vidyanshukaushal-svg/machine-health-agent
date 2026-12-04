@@ -80,6 +80,7 @@ from src.motor_analysis import (
     analyze_motor,
     apply_latest_validity_overrides,
     extract_ordered_channel_series,
+    extract_spike_positions_by_sensor,
 )
 from src.motor_statistics import calculate_motor_statistics_from_df
 from src.motor_visualization import create_motor_charts_from_df
@@ -413,6 +414,12 @@ def compute_fleet_analyses(df, fleet_quality=None, quality_config=None):
             or (motor_q.get("plausibility_limits") if isinstance(motor_q, dict) else None)
             or default_limits
         )
+        spike_positions_by_sensor = extract_spike_positions_by_sensor(motor_q)
+        source_timezone = (
+            quality_config.get("source_timezone")
+            if isinstance(quality_config, dict)
+            else None
+        )
         payload = {"motor_name": motor_id}
         latest_valid_by_sensor = {}
         for sensor_name in ("temperature", "vibration", "rpm"):
@@ -420,6 +427,8 @@ def compute_fleet_analyses(df, fleet_quality=None, quality_config=None):
                 motor_rows,
                 sensor_name,
                 plausibility_bounds=q_limits.get(sensor_name),
+                source_timezone=source_timezone,
+                exclude_prior_spike_positions=spike_positions_by_sensor.get(sensor_name),
             )
             payload[sensor_name] = readings
             latest_valid_by_sensor[sensor_name] = latest_valid

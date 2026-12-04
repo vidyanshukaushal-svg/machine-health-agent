@@ -32,6 +32,7 @@ from src.historical_monitoring import (
     assess_sensor_trend,
 )
 from src.maintenance_decision import (
+    URGENCY_ELEVATED_WATCHLIST,
     URGENCY_PRIORITY_INSPECTION,
     URGENCY_ROUTINE_MONITORING,
     URGENCY_URGENT_REVIEW,
@@ -331,10 +332,10 @@ class TestSpikesAndOutliersNoisyTelemetry(unittest.TestCase):
         )
         self.assertEqual(out_pers["decision"]["urgency"], URGENCY_URGENT_REVIEW)
 
-    @unittest.expectedFailure
     def test_spike_followed_by_normal_recovery_should_not_corrupt_baseline(self):
-        # Known defect #3: [60.0, 185.0, 60.0] °C inflates expanding prior mean to 122.5 °C,
-        # so the healthy 60.0 °C recovery point evaluates at -51.0% deviation -> Anomaly Detected.
+        # Phase 4F.3: [60.0, 185.0, 60.0] °C excludes the confirmed isolated spike 185.0
+        # from single-point prior baseline (overall_status="Normal"), while preserving
+        # 185.0 in historical timeline (total_anomalies=1 -> URGENCY_ELEVATED_WATCHLIST).
         df = _make_noisy_df(
             motor_id="M_SPIKE_POISON",
             temperatures=[60.0, 185.0, 60.0],
@@ -342,14 +343,13 @@ class TestSpikesAndOutliersNoisyTelemetry(unittest.TestCase):
             rpms=[1450, 1451, 1450],
         )
         out = _run_full_pipeline(df, "M_SPIKE_POISON")
-        # Desired behavior: normal recovery reading should not stay in Anomaly / Priority Inspection
         self.assertEqual(out["analysis"]["overall_status"], "Normal")
-        self.assertEqual(out["decision"]["urgency"], URGENCY_ROUTINE_MONITORING)
+        self.assertEqual(out["history"]["total_anomalies"], 1)
+        self.assertEqual(out["decision"]["urgency"], URGENCY_ELEVATED_WATCHLIST)
 
-    @unittest.expectedFailure
     def test_consecutive_in_bounds_glitch_spikes_should_not_pass_as_clean_telemetry(self):
-        # Known defect #4: _check_sudden_spikes() only checks isolated 1-step spikes (idx 1..len-2).
-        # 3 consecutive extreme in-bounds jumps reverting to baseline score 100.0 Good (0 spikes).
+        # Phase 4F.3: _check_sudden_spikes() detects reverting 2-3 point in-bounds bursts
+        # as a single spike event without double-counting.
         df = _make_noisy_df(
             motor_id="M_CONSEC_GLITCH",
             temperatures=[60.0, 60.1, 145.0, 148.0, 150.0, 60.2, 60.0],
@@ -357,7 +357,9 @@ class TestSpikesAndOutliersNoisyTelemetry(unittest.TestCase):
             rpms=[1450, 1451, 1449, 1450, 1451, 1450, 1449],
         )
         out = _run_full_pipeline(df, "M_CONSEC_GLITCH")
-        self.assertGreater(out["quality"]["issue_counts"]["sudden_spikes"], 0)
+        self.assertEqual(out["quality"]["issue_counts"]["sudden_spikes"], 1)
+        self.assertEqual(out["quality"]["quality_score"], 95.0)
+        self.assertEqual(out["analysis"]["overall_status"], "Normal")
 
 
 class TestGradualSensorDriftNoisyTelemetry(unittest.TestCase):
@@ -990,6 +992,146 @@ class TestImplausibleFiniteReadingsNoisyTelemetry(unittest.TestCase):
             "Insufficient Data",
         )
         self.assertFalse(dash_analyses["M_CUSTOM_LIM"]["is_analysis_trusted"])
+
+
+class TestPhase4F3SpikeAndBurstHardening(unittest.TestCase):
+    """Comprehensive 15-scenario regression matrix for Phase 4F.3 spike & burst hardening."""
+
+    def test_latest_active_spike_and_sustained_and_step_change_never_masked(self):
+        # Scenario 2: Latest active spike [60, 60.1, 185]
+        df_active = _make_noisy_df("M_ACTIVE", [60.0, 60.1, 185.0], [2.0, 2.0, 2.0], [1450, 1450, 1450])
+        out_active = _run_full_pipeline(df_active, "M_ACTIVE")
+        self.assertEqual(out_active["quality"]["issue_counts"]["sudden_spikes"], 0)
+        self.assertEqual(out_active["analysis"]["overall_status"], "Warning")
+        self.assertEqual(out_active["decision"]["urgency"], URGENCY_PRIORITY_INSPECTION)
+
+        # Scenario 4: Sustained escalation [60, 60.1, 145, 148, 150]
+        df_sust = _make_noisy_df("M_SUST", [60.0, 60.1, 145.0, 148.0, 150.0], [2.0] * 5, [1450] * 5)
+        out_sust = _run_full_pipeline(df_sust, "M_SUST")
+        self.assertEqual(out_sust["quality"]["issue_counts"]["sudden_spikes"], 0)
+        self.assertEqual(out_sust["analysis"]["overall_status"], "Warning")
+        self.assertEqual(out_sust["persistence"]["overall_persistence_status"], "Persistent Warning")
+        self.assertEqual(out_sust["decision"]["urgency"], URGENCY_URGENT_REVIEW)
+
+        # Scenario 5: Step change [60, 60.1, 145, 148, 150, 149]
+        df_step = _make_noisy_df("M_STEP", [60.0, 60.1, 145.0, 148.0, 150.0, 149.0], [2.0] * 6, [1450] * 6)
+        out_step = _run_full_pipeline(df_step, "M_STEP")
+        self.assertEqual(out_step["quality"]["issue_counts"]["sudden_spikes"], 0)
+        self.assertEqual(out_step["analysis"]["overall_status"], "Warning")
+        self.assertEqual(out_step["persistence"]["overall_persistence_status"], "Persistent Warning")
+        self.assertEqual(out_step["decision"]["urgency"], URGENCY_URGENT_REVIEW)
+
+    def test_missing_pre_post_and_invalid_intermediate_break_burst_continuity(self):
+        # Scenario 6: Missing pre-observation [None, 145, 148, 60.1]
+        df_pre = _make_noisy_df("M_PRE_MISS", [None, 145.0, 148.0, 60.1], [2.0] * 4, [1450] * 4)
+        out_pre = _run_full_pipeline(df_pre, "M_PRE_MISS")
+        self.assertEqual(out_pre["quality"]["issue_counts"]["sudden_spikes"], 0)
+        self.assertEqual(out_pre["analysis"]["overall_status"], "Warning")
+        self.assertEqual(out_pre["quality"]["quality_score"], 97.0)
+        self.assertTrue(out_pre["quality"]["is_analysis_trusted"])
+        self.assertEqual(out_pre["decision"]["urgency"], URGENCY_PRIORITY_INSPECTION)
+
+        # Scenario 7: Missing post-observation [60, 60.1, 145, 148, 150, None]
+        df_post = _make_noisy_df("M_POST_MISS", [60.0, 60.1, 145.0, 148.0, 150.0, None], [2.0] * 6, [1450] * 6)
+        out_post = _run_full_pipeline(df_post, "M_POST_MISS")
+        self.assertEqual(out_post["quality"]["issue_counts"]["sudden_spikes"], 0)
+        self.assertEqual(out_post["analysis"]["overall_status"], "Insufficient Data")
+        self.assertEqual(out_post["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+        # Scenario 8: Invalid observation inside potential burst [60, 145, "ERR", 148, 60.1]
+        df_mid = _make_noisy_df("M_MID_ERR", [60.0, 145.0, "ERR", 148.0, 60.1], [2.0] * 5, [1450] * 5)
+        out_mid = _run_full_pipeline(df_mid, "M_MID_ERR")
+        self.assertEqual(out_mid["quality"]["issue_counts"]["sudden_spikes"], 0)
+        self.assertEqual(out_mid["analysis"]["overall_status"], "Warning")
+        self.assertEqual(out_mid["decision"]["urgency"], URGENCY_PRIORITY_INSPECTION)
+
+    def test_integrity_failures_disable_burst_and_spike_exclusion(self):
+        # Scenario 9: Invalid latest timestamp
+        ts_bad = ["2026-11-30 08:00:00", "2026-11-30 08:10:00", "2026-11-30 08:20:00", "BAD_TS"]
+        df_bad_ts = _make_noisy_df("M_BAD_TS", [60.0, 145.0, 148.0, 60.1], [2.0] * 4, [1450] * 4, timestamps=ts_bad)
+        out_bad_ts = _run_full_pipeline(df_bad_ts, "M_BAD_TS")
+        self.assertEqual(out_bad_ts["quality"]["issue_counts"]["sudden_spikes"], 0)
+        self.assertFalse(out_bad_ts["quality"]["is_analysis_trusted"])
+        self.assertEqual(out_bad_ts["analysis"]["overall_status"], "Insufficient Data")
+        self.assertEqual(out_bad_ts["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+        # Scenario 10: Conflicting duplicate latest timestamp
+        ts_conf = [
+            "2026-11-30 08:00:00",
+            "2026-11-30 08:10:00",
+            "2026-11-30 08:20:00",
+            "2026-11-30 08:30:00",
+            "2026-11-30 08:30:00",
+        ]
+        df_conf = _make_noisy_df("M_CONF", [60.0, 145.0, 148.0, 60.1, 65.0], [2.0] * 5, [1450] * 5, timestamps=ts_conf)
+        out_conf = _run_full_pipeline(df_conf, "M_CONF")
+        self.assertEqual(out_conf["quality"]["issue_counts"]["sudden_spikes"], 0)
+        self.assertFalse(out_conf["quality"]["is_analysis_trusted"])
+        self.assertEqual(out_conf["analysis"]["overall_status"], "Insufficient Data")
+        self.assertEqual(out_conf["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+    def test_row_position_identity_adversarial_latest_out_of_order_and_multisensor(self):
+        from src.motor_analysis import extract_ordered_channel_series
+
+        # Scenario 11: Non-unique DataFrame index [0, 0, 0]
+        df_dup_idx = _make_noisy_df("M_DUP_IDX", [60.0, 185.0, 60.0], [2.0] * 3, [1450] * 3)
+        df_dup_idx.index = [0, 0, 0]
+        out_dup_idx = _run_full_pipeline(df_dup_idx, "M_DUP_IDX")
+        self.assertEqual(out_dup_idx["quality"]["issue_counts"]["sudden_spikes"], 1)
+        self.assertEqual(out_dup_idx["analysis"]["overall_status"], "Normal")
+        self.assertEqual(out_dup_idx["decision"]["urgency"], URGENCY_ELEVATED_WATCHLIST)
+
+        # Scenario 12: Direct helper adversarial latest-row exclusion
+        df_adv = _make_noisy_df("M_ADV", [60.0, 60.1, 185.0], [2.0] * 3, [1450] * 3)
+        readings_adv, latest_valid_adv = extract_ordered_channel_series(
+            df_adv, "temperature", exclude_prior_spike_positions={2}
+        )
+        self.assertEqual(readings_adv, [60.0, 60.1, 185.0])
+        self.assertTrue(latest_valid_adv)
+
+        # Scenario 13: Out-of-order rows + exact duplicate
+        ts_ooo = [
+            "2026-11-30 08:20:00",
+            "2026-11-30 08:00:00",
+            "2026-11-30 08:10:00",
+            "2026-11-30 08:00:00",
+        ]
+        df_ooo = _make_noisy_df("M_OOO", [60.0, 60.0, 185.0, 60.0], [2.0] * 4, [1450] * 4, timestamps=ts_ooo)
+        out_ooo = _run_full_pipeline(df_ooo, "M_OOO")
+        self.assertEqual(out_ooo["quality"]["issue_counts"]["sudden_spikes"], 1)
+        self.assertEqual(out_ooo["analysis"]["overall_status"], "Normal")
+        self.assertEqual(out_ooo["decision"]["urgency"], URGENCY_ELEVATED_WATCHLIST)
+
+        # Scenario 14: Independent multi-sensor patterns (Temp spike + Vib sustained fault)
+        df_multi = _make_noisy_df(
+            "M_MULTI",
+            [60.0, 185.0, 60.0, 60.1, 60.0],
+            [2.0, 2.0, 4.5, 4.8, 5.2],
+            [1450] * 5,
+        )
+        out_multi = _run_full_pipeline(df_multi, "M_MULTI")
+        self.assertEqual(out_multi["analysis"]["sensor_results"]["temperature"], "Normal Behaviour")
+        self.assertEqual(out_multi["analysis"]["sensor_results"]["vibration"], "Anomaly Detected")
+        self.assertEqual(out_multi["decision"]["urgency"], URGENCY_URGENT_REVIEW)
+
+        # Scenario 15: No-timestamp legacy positional fallback (spike exclusion disabled, fails closed)
+        df_no_ts = pd.DataFrame(
+            {
+                "motor_id": ["M_NO_TS"] * 3,
+                "temperature": [60.0, 185.0, 60.0],
+                "vibration": [2.0, 2.0, 2.0],
+                "rpm": [1450, 1450, 1450],
+            }
+        )
+        readings_no_ts, valid_no_ts = extract_ordered_channel_series(
+            df_no_ts, "temperature", exclude_prior_spike_positions={1}
+        )
+        self.assertEqual(readings_no_ts, [60.0, 185.0, 60.0])
+        self.assertTrue(valid_no_ts)
+        out_no_ts = _run_full_pipeline(df_no_ts, "M_NO_TS")
+        self.assertFalse(out_no_ts["quality"]["timestamp_integrity"]["integrity_passed"])
+        self.assertFalse(out_no_ts["quality"]["is_analysis_trusted"])
+        self.assertEqual(out_no_ts["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
 
 
 if __name__ == "__main__":
