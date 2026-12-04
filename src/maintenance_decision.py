@@ -1574,3 +1574,148 @@ def build_maintenance_decision(
         "service_context": service_context,
         "disclaimer": DECISION_DISCLAIMER,
     }
+
+
+_CANONICAL_QUALITY_CATEGORIES = frozenset({"Good", "Fair", "Poor", "Insufficient Data"})
+_CANONICAL_CHECKLIST_KEYS = frozenset({"category", "priority", "check", "trigger_reason"})
+
+
+def validate_decision_payload(
+    decision,
+    expected_motor_id=None,
+    fair_min_threshold=60.0,
+    require_disclaimer=False,
+    require_nonempty_rationale=False,
+    require_nonempty_checklist=False,
+):
+    """Canonical structural, trust, identity, and nested-element validator for maintenance decisions.
+
+    Returns (is_valid: bool, error_reason: str | None) without mutating decision.
+    """
+    if isinstance(fair_min_threshold, bool) or not isinstance(fair_min_threshold, (int, float)):
+        return False, "invalid fair_min_threshold configuration (expected finite 0-100)"
+    try:
+        fair_min_val = float(fair_min_threshold)
+    except (OverflowError, TypeError, ValueError):
+        return False, "invalid fair_min_threshold configuration (expected finite 0-100)"
+    if not math.isfinite(fair_min_val) or fair_min_val < 0.0 or fair_min_val > 100.0:
+        return False, "invalid fair_min_threshold configuration (expected finite 0-100)"
+
+    if not isinstance(decision, dict) or not decision:
+        return False, "decision payload must be a non-empty dictionary"
+
+    required_keys = [
+        "motor_id",
+        "overall_status",
+        "urgency",
+        "urgency_level",
+        "is_analysis_trusted",
+        "deterministic_summary",
+        "recommended_action",
+        "reasoning",
+        "evidence",
+        "conflicting_evidence",
+        "inspection_checklist",
+    ]
+    if require_disclaimer:
+        required_keys.append("disclaimer")
+
+    missing = [k for k in required_keys if k not in decision]
+    if missing:
+        return False, f"missing required field(s): {', '.join(missing)}"
+
+    for str_key in (
+        "motor_id",
+        "overall_status",
+        "urgency",
+        "deterministic_summary",
+        "recommended_action",
+    ):
+        val = decision.get(str_key)
+        if not isinstance(val, str) or not val.strip():
+            return False, f"field '{str_key}' must be a non-empty string"
+
+    if "disclaimer" in decision and decision["disclaimer"] is not None:
+        if not isinstance(decision["disclaimer"], str) or not decision["disclaimer"].strip():
+            return False, "field 'disclaimer' must be a non-empty string"
+    elif require_disclaimer:
+        return False, "field 'disclaimer' must be a non-empty string"
+
+    if isinstance(expected_motor_id, str) and expected_motor_id.strip():
+        if decision["motor_id"].strip() != expected_motor_id.strip():
+            return False, "decision motor_id does not match target motor"
+
+    urgency = decision["urgency"].strip()
+    if urgency not in URGENCY_LEVEL_ORDER:
+        return False, "unrecognized urgency value"
+
+    urgency_level = decision.get("urgency_level")
+    if isinstance(urgency_level, bool) or not isinstance(urgency_level, int):
+        return False, "field 'urgency_level' must be an integer"
+    if urgency_level != URGENCY_LEVEL_ORDER[urgency]:
+        return False, f"contradictory urgency_level for urgency '{urgency}'"
+
+    is_trusted = decision.get("is_analysis_trusted")
+    if not isinstance(is_trusted, bool):
+        return False, "field 'is_analysis_trusted' must be a boolean"
+
+    q_score = decision.get("data_quality_score")
+    if q_score is not None:
+        if (
+            isinstance(q_score, bool)
+            or not isinstance(q_score, (int, float))
+            or not math.isfinite(float(q_score))
+            or float(q_score) < 0.0
+            or float(q_score) > 100.0
+        ):
+            return False, "field 'data_quality_score' must be None or finite 0-100"
+        q_score = float(q_score)
+
+    q_cat = decision.get("data_quality_category")
+    if q_cat is not None:
+        if not isinstance(q_cat, str):
+            return False, "field 'data_quality_category' must be None or a recognized category"
+        q_cat_clean = q_cat.strip()
+        if q_cat_clean not in _CANONICAL_QUALITY_CATEGORIES:
+            return False, "unrecognized data_quality_category value"
+        q_cat = q_cat_clean
+
+    if is_trusted and (
+        q_cat in ("Poor", "Insufficient Data")
+        or (q_score is not None and q_score < fair_min_val)
+    ):
+        return False, "contradictory is_analysis_trusted=True with Poor/low quality metadata"
+
+    for opt_str_key in ("persistence_status", "detected_pattern"):
+        if opt_str_key in decision and decision[opt_str_key] is not None:
+            if not isinstance(decision[opt_str_key], str) or not decision[opt_str_key].strip():
+                return False, f"field '{opt_str_key}' must be a non-empty string when supplied"
+
+    if "persistent_sensors" in decision and decision["persistent_sensors"] is not None:
+        ps = decision["persistent_sensors"]
+        if not isinstance(ps, list) or any(not isinstance(item, str) or not item.strip() for item in ps):
+            return False, "field 'persistent_sensors' must be a list of non-empty strings"
+
+    for list_key in ("reasoning", "evidence", "conflicting_evidence"):
+        raw_list = decision.get(list_key)
+        if not isinstance(raw_list, list):
+            return False, f"field '{list_key}' must be a list of strings"
+        if require_nonempty_rationale and list_key in ("reasoning", "evidence") and not raw_list:
+            return False, f"field '{list_key}' must not be empty"
+        for item in raw_list:
+            if not isinstance(item, str) or not item.strip():
+                return False, f"field '{list_key}' must contain non-empty strings only"
+
+    raw_checklist = decision.get("inspection_checklist")
+    if not isinstance(raw_checklist, list):
+        return False, "field 'inspection_checklist' must be a list of step dicts"
+    if require_nonempty_checklist and not raw_checklist:
+        return False, "field 'inspection_checklist' must not be empty"
+    for step in raw_checklist:
+        if not isinstance(step, dict) or not _CANONICAL_CHECKLIST_KEYS.issubset(step.keys()):
+            return False, "each inspection_checklist entry must be a dict with category, priority, check, trigger_reason"
+        for req_k in _CANONICAL_CHECKLIST_KEYS:
+            if not isinstance(step.get(req_k), str) or not step[req_k].strip():
+                return False, f"inspection_checklist step field '{req_k}' must be a non-empty string"
+
+    return True, None

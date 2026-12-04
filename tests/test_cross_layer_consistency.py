@@ -445,15 +445,13 @@ class TestDecisionValidatorParity(unittest.TestCase):
         ):
             with self.subTest(case=name):
                 d_ok, (p_ok, _), (g_ok, _) = self._run_three_validators(dash_mod, payload)
-                # Confirmed current reality: Dashboard accepts all four while PDF & Gemini reject them
-                self.assertTrue(d_ok)
+                # Phase 4F.2: Dashboard, PDF, and Gemini all reject contradictory trust and malformed items
+                self.assertFalse(d_ok)
                 self.assertFalse(p_ok)
                 self.assertFalse(g_ok)
 
-    @unittest.expectedFailure
     def test_validator_parity_on_trust_and_nested_element_validation(self):
-        # Known defect: Dashboard validator must reject contradictory Poor/low-score trust
-        # and malformed checklist/reasoning elements to maintain parity with PDF and Gemini.
+        # Dashboard validator rejects contradictory Poor/low-score trust and malformed nested elements.
         dash_mod = _load_dashboard_module()
         poor_trusted = deepcopy(self._valid_fixture())
         poor_trusted["is_analysis_trusted"] = True
@@ -486,10 +484,8 @@ class TestMotorIdentityProtection(unittest.TestCase):
         )
         return _run_pipeline(df1, "Motor_01"), _run_pipeline(df2, "Motor_02")
 
-    @unittest.expectedFailure
     def test_motor_id_mismatch_rejected_by_dashboard_decision_card(self):
-        # Known defect: render_maintenance_decision_card("Motor_02", dec_m1) does not verify
-        # decision["motor_id"] == selected_motor, rendering Motor_01's Urgent Review on Motor_02.
+        # render_maintenance_decision_card("Motor_02", dec_m1) verifies decision["motor_id"] == selected_motor.
         dash_mod = _load_dashboard_module()
         out1, _ = self._two_motors()
         fake_st = _RecordingStreamlit()
@@ -499,10 +495,8 @@ class TestMotorIdentityProtection(unittest.TestCase):
         self.assertTrue(fake_st.errors)
         self.assertNotIn(out1["decision"]["recommended_action"], fake_st.all_text())
 
-    @unittest.expectedFailure
     def test_motor_id_mismatch_rejected_by_motor_pdf(self):
-        # Known defect: generate_motor_report_pdf(analysis_m2, maintenance_decision=dec_m1)
-        # does not reject decision["motor_id"] != motor_analysis["motor_name"].
+        # generate_motor_report_pdf(analysis_m2, maintenance_decision=dec_m1) rejects mismatched motor_id.
         out1, out2 = self._two_motors()
         with patch("google.genai.Client"):
             pdf_bytes = generate_motor_report_pdf(
@@ -554,11 +548,8 @@ class TestMissingDecisionFailClosed(unittest.TestCase):
         self.assertNotIn("STALE_GEMINI_TEXT", pdf_txt)
         self.assertNotIn("Advisory Only", pdf_txt)
 
-    @unittest.expectedFailure
     def test_missing_decision_must_not_fall_back_to_routine_action_in_insights_and_pdf(self):
-        # Known defect: When maintenance_decision=None on a Normal analysis snapshot,
-        # AI Insights (L1666) and PDF Section 5 (L1017, decision_supplied=False) still output
-        # legacy baseline["recommended_action"] = "Continue routine monitoring." instead of failing closed.
+        # Option A: When maintenance_decision=None, AI Insights and PDF fail closed without routine clearance.
         dash_mod = _load_dashboard_module()
         df_norm = _make_df(
             "M_NORM",
@@ -699,11 +690,8 @@ class TestGeminiAdvisoryIsolationAndCache(unittest.TestCase):
             )
             self.assertEqual(mock_nav_cli.call_count, 1)
 
-    @unittest.expectedFailure
     def test_stale_gemini_cache_when_decision_changes_under_same_dataset_signature(self):
-        # Known defect: ai_explanations cache key is f"motor::{dataset_signature}::{selected_motor}",
-        # omitting _decision_payload_signature(decision), and neither Dashboard nor PDF checks
-        # cached_ai["motor_id"] / cached_ai["urgency"] against the active decision.
+        # ai_explanations cache key includes _decision_payload_signature(decision) and verifies provenance.
         dash_mod = _load_dashboard_module()
         df_prio = _make_df(
             "Motor_01",
@@ -788,11 +776,8 @@ class TestTrustStatePresentation(unittest.TestCase):
         # Note: Section 1c still displays the supplied decision's urgency from Python decision dict
         self.assertIn("Urgent Review (Level 2/5)", txt)
 
-    @unittest.expectedFailure
     def test_untrusted_decision_with_non_verify_urgency_banner_parity(self):
-        # Known defect: When is_analysis_trusted=False with urgency != 'Verify Telemetry First',
-        # PDF renders an explicit red UNTRUSTED warning banner, whereas Dashboard renders
-        # only small caption text and no st.warning / st.error alert box.
+        # Dashboard renders an explicit untrusted error banner whenever is_analysis_trusted=False.
         dash_mod = _load_dashboard_module()
         df = _make_df(
             "M_UNTRUST_BADGE",
@@ -1012,10 +997,8 @@ class TestCrossLayerCacheInvalidation(unittest.TestCase):
             self.assertIn("Priority Inspection (Level 3/5)", _extract_pdf_text(bytes_b))
             mock_cli.assert_not_called()
 
-    @unittest.expectedFailure
     def test_in_place_dataframe_mutation_causes_stale_bundle_cache(self):
-        # Known defect: _build_bundle_cache_key() keys uploaded_raw by (fingerprint, id(raw_df), len, cols).
-        # Mutating raw_df cells in-place keeps identical key and returns stale cached bundle/signature.
+        # _build_bundle_cache_key() includes content signature so in-place mutations invalidate cache.
         dash_mod = _load_dashboard_module()
         import streamlit as st
 
@@ -1044,6 +1027,137 @@ class TestCrossLayerCacheInvalidation(unittest.TestCase):
         ws["raw_df"].loc[3, "temperature"] = "89.0"
         b_after = dash_mod.resolve_active_dataset_bundle("Uploaded Raw Dataset", workspace=ws)
         self.assertNotEqual(b_before["dataset_signature"], b_after["dataset_signature"])
+
+
+class TestPhase4F2ReviewHardening(unittest.TestCase):
+    """Regression tests for F-01 (type-aware DF signature), F-02 (strict Gemini provenance), F-03 (threshold hardening)."""
+
+    def test_f01_type_aware_dataframe_signature_distinguishes_collisions(self):
+        dash_mod = _load_dashboard_module()
+
+        # 1. NaN / NaT vs empty string
+        df_nan = pd.DataFrame({"a": [float("nan")], "ts": [pd.NaT]})
+        df_empty_str = pd.DataFrame({"a": [""], "ts": [""]})
+        self.assertNotEqual(
+            dash_mod._compute_dataframe_signature(df_nan),
+            dash_mod._compute_dataframe_signature(df_empty_str),
+        )
+
+        # 2. Integer 1 vs string "1" vs bool True
+        df_int = pd.DataFrame({"v": pd.Series([1], dtype="object")})
+        df_str = pd.DataFrame({"v": pd.Series(["1"], dtype="object")})
+        df_bool = pd.DataFrame({"v": pd.Series([True], dtype="object")})
+        sig_int = dash_mod._compute_dataframe_signature(df_int)
+        sig_str = dash_mod._compute_dataframe_signature(df_str)
+        sig_bool = dash_mod._compute_dataframe_signature(df_bool)
+        self.assertEqual(len({sig_int, sig_str, sig_bool}), 3)
+
+        # 3. Empty DataFrames with different columns or dtypes
+        df_e1 = pd.DataFrame({"a": pd.Series([], dtype="float64")})
+        df_e2 = pd.DataFrame({"a": pd.Series([], dtype="object")})
+        df_e3 = pd.DataFrame({"b": pd.Series([], dtype="float64")})
+        self.assertEqual(
+            len(
+                {
+                    dash_mod._compute_dataframe_signature(df_e1),
+                    dash_mod._compute_dataframe_signature(df_e2),
+                    dash_mod._compute_dataframe_signature(df_e3),
+                }
+            ),
+            3,
+        )
+
+    def test_f02_strict_gemini_provenance_in_dashboard_and_pdf(self):
+        dash_mod = _load_dashboard_module()
+        df = _make_df(
+            "Motor_01",
+            [60.0, 60.1, 60.2, 60.0, 60.1, 60.2],
+            [2.0, 2.1, 2.0, 2.1, 2.0, 2.1],
+            [1450, 1451, 1449, 1450, 1451, 1450],
+        )
+        out = _run_pipeline(df, "Motor_01")
+        dec = out["decision"]
+        dec_sig = dash_mod._decision_payload_signature(dec)
+        sig = "sig_prov"
+        cache_key = f"motor::{sig}::Motor_01::{dec_sig}"
+
+        bad_cases = [
+            ("missing_motor", {"source": "gemini", "urgency": dec["urgency"], "ai_explanation": "BAD_MISSING_MOTOR"}),
+            ("missing_urgency", {"source": "gemini", "motor_id": "Motor_01", "ai_explanation": "BAD_MISSING_URGENCY"}),
+            ("malformed_motor", {"source": "gemini", "motor_id": 123, "urgency": dec["urgency"], "ai_explanation": "BAD_MAL_MOTOR"}),
+            ("mismatch_motor", {"source": "gemini", "motor_id": "Motor_99", "urgency": dec["urgency"], "ai_explanation": "BAD_MISMATCH_MOTOR"}),
+            ("mismatch_urgency", {"source": "gemini", "motor_id": "Motor_01", "urgency": URGENCY_URGENT_REVIEW, "ai_explanation": "BAD_MISMATCH_URGENCY"}),
+        ]
+        for label, bad_payload in bad_cases:
+            with self.subTest(case=label):
+                fake_st = _RecordingStreamlit(session_state={"ai_explanations": {cache_key: bad_payload}})
+                with patch.object(dash_mod, "st", fake_st), patch("google.genai.Client"):
+                    dash_mod.render_ai_insights_section(
+                        "Motor_01",
+                        df,
+                        out["analysis"],
+                        "2026-11-30 08:50:00",
+                        dataset_signature=sig,
+                        source_id="builtin",
+                        decision=dec,
+                    )
+                    pdf_bytes = generate_motor_report_pdf(
+                        out["analysis"],
+                        sensor_metrics=out["metrics"],
+                        explanation_payload=bad_payload,
+                        maintenance_decision=dec,
+                    )
+                self.assertNotIn(bad_payload["ai_explanation"], fake_st.all_text())
+                self.assertNotIn(bad_payload["ai_explanation"], _extract_pdf_text(pdf_bytes))
+
+        # Valid provenance renders cleanly in both Dashboard and PDF
+        good_payload = {
+            "source": "gemini",
+            "motor_id": "Motor_01",
+            "urgency": dec["urgency"],
+            "model": "gemini-mock",
+            "ai_explanation": "VALID_GEMINI_PROVENANCE_TEXT",
+        }
+        fake_st_ok = _RecordingStreamlit(session_state={"ai_explanations": {cache_key: good_payload}})
+        with patch.object(dash_mod, "st", fake_st_ok), patch("google.genai.Client"):
+            dash_mod.render_ai_insights_section(
+                "Motor_01",
+                df,
+                out["analysis"],
+                "2026-11-30 08:50:00",
+                dataset_signature=sig,
+                source_id="builtin",
+                decision=dec,
+            )
+            pdf_ok = generate_motor_report_pdf(
+                out["analysis"],
+                sensor_metrics=out["metrics"],
+                explanation_payload=good_payload,
+                maintenance_decision=dec,
+            )
+        self.assertIn("VALID_GEMINI_PROVENANCE_TEXT", fake_st_ok.all_text())
+        self.assertIn("VALID_GEMINI_PROVENANCE_TEXT", _extract_pdf_text(pdf_ok))
+
+    def test_f03_validate_decision_payload_rejects_invalid_fair_min_threshold(self):
+        from src.maintenance_decision import validate_decision_payload
+
+        valid_dec = TestDecisionValidatorParity._valid_fixture()
+        for bad_thresh in (
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            10**10000,
+            -0.1,
+            100.1,
+            "60",
+            True,
+            False,
+            None,
+        ):
+            with self.subTest(fair_min_threshold=bad_thresh):
+                ok, err = validate_decision_payload(valid_dec, fair_min_threshold=bad_thresh)
+                self.assertFalse(ok)
+                self.assertIn("fair_min_threshold", err)
 
 
 if __name__ == "__main__":

@@ -321,6 +321,8 @@ class TestReportGenerator(unittest.TestCase):
         )
         gemini_payload = {
             "motor_name": "Motor_02",
+            "motor_id": decision["motor_id"],
+            "urgency": decision["urgency"],
             "overall_status": "Critical",
             "source": "gemini",
             "model": "gemini-3.5-flash-lite",
@@ -3124,7 +3126,13 @@ class TestDashboardPerformanceOptimization(unittest.TestCase):
                 b_raw["motor_analyses"]["U_PDF"],
                 {},
                 None,
-                {"source": "gemini", "model": "gemini-test", "ai_explanation": "Fresh AI text."},
+                {
+                    "source": "gemini",
+                    "motor_id": u_pdf_decision["motor_id"],
+                    "urgency": u_pdf_decision["urgency"],
+                    "model": "gemini-test",
+                    "ai_explanation": "Fresh AI text.",
+                },
                 b_raw["dataset_label"],
                 b_raw["dataset_signature"],
                 maintenance_decision=u_pdf_decision,

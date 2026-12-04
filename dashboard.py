@@ -9,6 +9,7 @@ Visual layer over the existing src/ pipeline:
 All displayed telemetry and thresholds are simulated for demonstration only.
 """
 
+from datetime import datetime
 import hashlib
 import json
 import logging
@@ -71,6 +72,7 @@ from src.maintenance_decision import (
     URGENCY_URGENT_REVIEW,
     URGENCY_VERIFY_TELEMETRY,
     build_maintenance_decision,
+    validate_decision_payload,
 )
 from src.maintenance_explainer import generate_maintenance_explanation
 from src.maintenance_priority import rank_fleet_priorities
@@ -320,11 +322,58 @@ def _prepare_analytics_df(df):
     return work.reset_index(drop=True)
 
 
+def _encode_signature_cell(val):
+    """Encode one DataFrame cell deterministically with explicit type discrimination."""
+    if val is None:
+        return ["null", None]
+    if isinstance(val, bool):
+        return ["bool", val]
+    if isinstance(val, datetime):
+        try:
+            if pd.isna(val):
+                return ["na", type(val).__name__]
+        except (TypeError, ValueError):
+            pass
+        try:
+            tz_tag = "aware" if val.utcoffset() is not None else "naive"
+        except (TypeError, ValueError, OverflowError):
+            tz_tag = "unknown_tz"
+        return ["datetime", type(val).__name__, tz_tag, val.isoformat()]
+    try:
+        if pd.isna(val):
+            return ["na", type(val).__name__]
+    except (TypeError, ValueError):
+        pass
+    if isinstance(val, int):
+        return ["int", int(val)]
+    if isinstance(val, float):
+        return ["float", repr(float(val))]
+    if isinstance(val, str):
+        return ["str", val]
+    return ["obj", f"{type(val).__module__}.{type(val).__name__}", repr(val)]
+
+
 def _compute_dataframe_signature(df):
-    """Compute a deterministic content digest of df without modifying it."""
-    if not isinstance(df, pd.DataFrame) or df.empty:
-        return "empty"
-    serialized = df.to_csv(index=False).encode("utf-8", errors="replace")
+    """Compute a deterministic, type-aware content digest of df without modifying it."""
+    if not isinstance(df, pd.DataFrame):
+        return "non_dataframe"
+
+    col_meta = [
+        [type(col).__name__, str(col), str(dtype)]
+        for col, dtype in zip(df.columns, df.dtypes)
+    ]
+    rows_encoded = [
+        [_encode_signature_cell(cell) for cell in row]
+        for row in df.itertuples(index=False, name=None)
+    ]
+    payload = {
+        "shape": [len(df), len(df.columns)],
+        "columns": col_meta,
+        "rows": rows_encoded,
+    }
+    serialized = json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode(
+        "utf-8", errors="replace"
+    )
     return hashlib.sha256(serialized).hexdigest()[:16]
 
 
@@ -816,7 +865,7 @@ def _build_bundle_cache_key(resolved_source, data_path, ws):
             (
                 "uploaded_raw",
                 ws.get("fingerprint"),
-                id(raw_df),
+                _compute_dataframe_signature(raw_df),
                 len(raw_df),
                 tuple(raw_df.columns),
             ),
@@ -832,7 +881,7 @@ def _build_bundle_cache_key(resolved_source, data_path, ws):
                 ws.get("fingerprint"),
                 len(audit_trail),
                 audit_ids,
-                id(rev_df),
+                _compute_dataframe_signature(rev_df),
                 len(rev_df),
                 tuple(rev_df.columns),
             ),
@@ -1517,6 +1566,26 @@ def render_overview_section(bundle):
         st.error("Unable to render Fleet Maintenance Intelligence Report for this dataset.")
 
 
+def _has_valid_gemini_provenance(payload, expected_motor_id, expected_urgency):
+    """Return True only when a Gemini payload carries exact matching motor_id and urgency."""
+    if not isinstance(payload, dict) or payload.get("source") != "gemini":
+        return True
+    if not isinstance(expected_motor_id, str) or not expected_motor_id.strip():
+        return False
+    if not isinstance(expected_urgency, str) or not expected_urgency.strip():
+        return False
+    ai_motor = payload.get("motor_id")
+    ai_urgency = payload.get("urgency")
+    if not isinstance(ai_motor, str) or not ai_motor.strip():
+        return False
+    if not isinstance(ai_urgency, str) or not ai_urgency.strip():
+        return False
+    return (
+        ai_motor.strip() == expected_motor_id.strip()
+        and ai_urgency.strip() == expected_urgency.strip()
+    )
+
+
 def render_ai_insights_section(
     selected_motor,
     selected_df,
@@ -1534,11 +1603,17 @@ def render_ai_insights_section(
 
     # Always compute deterministic rule-based explanation first (zero API calls)
     baseline = generate_maintenance_explanation(motor_analysis)
+    decision_valid = _is_valid_decision_payload(decision, expected_motor_id=selected_motor)
+    dec_sig = _decision_payload_signature(decision) if decision_valid else "invalid_or_none"
     cache = st.session_state.setdefault("ai_explanations", {})
-    cache_key = f"motor::{dataset_signature}::{selected_motor}"
+    cache_key = f"motor::{dataset_signature}::{selected_motor}::{dec_sig}"
     cached_ai = lru_cache_get(cache, cache_key)
+    if isinstance(cached_ai, dict) and cached_ai.get("source") == "gemini":
+        if not decision_valid or not _has_valid_gemini_provenance(
+            cached_ai, selected_motor, decision["urgency"]
+        ):
+            cached_ai = None
 
-    decision_valid = _is_valid_decision_payload(decision)
     is_decision_trusted = bool(decision.get("is_analysis_trusted")) if decision_valid else False
     is_verify_telemetry = (
         decision.get("urgency") == URGENCY_VERIFY_TELEMETRY
@@ -1650,6 +1725,11 @@ def render_ai_insights_section(
                 )
 
         active_result = cache.get(cache_key)
+        if isinstance(active_result, dict) and active_result.get("source") == "gemini":
+            if not decision_valid or not _has_valid_gemini_provenance(
+                active_result, selected_motor, decision["urgency"]
+            ):
+                active_result = None
 
         if motor_analysis.get("is_analysis_trusted") is False:
             st.error(
@@ -1682,15 +1762,22 @@ def render_ai_insights_section(
 
         # Always keep deterministic findings, possible causes, authoritative action, and disclaimer visible
         display_findings = baseline["findings"]
-        display_action = (
-            decision["recommended_action"].strip()
-            if decision_valid
-            else baseline["recommended_action"]
-        )
-        if not decision_valid and motor_analysis.get("is_analysis_trusted") is False:
+        if decision_valid:
+            display_action = decision["recommended_action"].strip()
+        elif motor_analysis.get("is_analysis_trusted") is False:
             display_action = (
                 f"UNTRUSTED TELEMETRY — Verify sensor integrity before acting on raw status "
                 f"'{motor_analysis['overall_status']}'."
+            )
+        else:
+            st.warning(
+                f"Deterministic maintenance decision is unavailable or invalid for {selected_motor}. "
+                "No maintenance clearance is asserted; regenerate the deterministic decision before taking action."
+            )
+            display_action = (
+                "Deterministic decision details unavailable — no authoritative maintenance "
+                "decision or maintenance clearance is being asserted. Verify raw telemetry "
+                "and regenerate the deterministic decision before taking action."
             )
 
         st.markdown("#### Deterministic Findings")
@@ -1833,37 +1920,16 @@ def _build_motor_decision_for_detail(
     return decision
 
 
-def _is_valid_decision_payload(decision):
-    """Return True when decision dict matches required build_maintenance_decision() fields."""
-    if not isinstance(decision, dict) or not decision:
-        return False
-    for key in (
-        "motor_id",
-        "overall_status",
-        "urgency",
-        "recommended_action",
-        "deterministic_summary",
-        "disclaimer",
-    ):
-        val = decision.get(key)
-        if not isinstance(val, str) or not val.strip():
-            return False
-    urgency = decision["urgency"].strip()
-    if urgency not in URGENCY_LEVEL_ORDER:
-        return False
-    urgency_level = decision.get("urgency_level")
-    if (
-        isinstance(urgency_level, bool)
-        or not isinstance(urgency_level, int)
-        or urgency_level != URGENCY_LEVEL_ORDER[urgency]
-    ):
-        return False
-    if not isinstance(decision.get("is_analysis_trusted"), bool):
-        return False
-    for list_key in ("evidence", "reasoning", "conflicting_evidence", "inspection_checklist"):
-        if not isinstance(decision.get(list_key), list):
-            return False
-    return True
+def _is_valid_decision_payload(decision, expected_motor_id=None):
+    """Return True when decision dict passes canonical validation for expected_motor_id."""
+    raw_fair_min = DEFAULT_QUALITY_CONFIG.get("category_thresholds", {}).get("fair_min", 60.0)
+    is_valid, _ = validate_decision_payload(
+        decision,
+        expected_motor_id=expected_motor_id,
+        fair_min_threshold=raw_fair_min,
+        require_disclaimer=True,
+    )
+    return is_valid
 
 
 def render_maintenance_decision_card(selected_motor, decision):
@@ -1874,7 +1940,7 @@ def render_maintenance_decision_card(selected_motor, decision):
         "(computed without Gemini)."
     )
 
-    if not _is_valid_decision_payload(decision):
+    if not _is_valid_decision_payload(decision, expected_motor_id=selected_motor):
         with st.container(border=True):
             st.error(
                 f"Deterministic maintenance decision is unavailable or invalid for {selected_motor}. "
@@ -1940,6 +2006,11 @@ def render_maintenance_decision_card(selected_motor, decision):
             st.warning(
                 "Verify Telemetry First: Deterministic rules paused maintenance clearance until "
                 "sensor reliability, channel coverage, or historical continuity is verified."
+            )
+        elif not is_trusted:
+            st.error(
+                "UNTRUSTED TELEMETRY DECISION: Telemetry analysis is marked UNTRUSTED; "
+                "verify sensor integrity before acting on this status."
             )
 
         st.markdown("#### Deterministic Explanation")
@@ -2216,8 +2287,16 @@ def render_motor_analytics_section(bundle):
             selected_stats_dict = (
                 selected_stats.iloc[0].to_dict() if not selected_stats.empty else None
             )
-            cache_key = f"motor::{dataset_signature}::{selected_motor}"
+            active_dec = motor_detail.get("decision")
+            dec_valid = _is_valid_decision_payload(active_dec, expected_motor_id=selected_motor)
+            dec_sig = _decision_payload_signature(active_dec) if dec_valid else "invalid_or_none"
+            cache_key = f"motor::{dataset_signature}::{selected_motor}::{dec_sig}"
             cached_explanation = st.session_state.get("ai_explanations", {}).get(cache_key)
+            if isinstance(cached_explanation, dict) and cached_explanation.get("source") == "gemini":
+                if not dec_valid or not _has_valid_gemini_provenance(
+                    cached_explanation, selected_motor, active_dec["urgency"]
+                ):
+                    cached_explanation = None
             motor_pdf_downloader = build_motor_pdf_download_fn(
                 selected_motor=selected_motor,
                 motor_analysis=motor_analyses[selected_motor],
@@ -2226,7 +2305,7 @@ def render_motor_analytics_section(bundle):
                 explanation_payload=cached_explanation,
                 dataset_label=dataset_label,
                 dataset_signature=dataset_signature,
-                maintenance_decision=motor_detail.get("decision"),
+                maintenance_decision=active_dec,
             )
             st.download_button(
                 label="Download PDF Report",

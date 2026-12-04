@@ -373,32 +373,35 @@ class TestPDFFailClosedDecisionF03(unittest.TestCase):
         self.assertRegex(txt, r"bad\s*<\s*tag\s*>\s*&\s*detail")
         self.assertIn("...", txt)
 
-    def test_omitted_and_explicit_none_preserve_legacy_behaviour_and_valid_unchanged(self):
+    def test_omitted_and_explicit_none_fail_closed_and_valid_unchanged(self):
         analysis, valid_dec = _valid_trusted_decision("Motor_Legacy")
 
-        # 1. Omitted decision preserves legacy behaviour
+        # 1. Omitted decision fails closed under Option A (no legacy routine clearance)
         with patch("google.genai.Client") as mock_client:
             pdf_omitted = generate_motor_report_pdf(analysis)
             mock_client.assert_not_called()
         txt_omitted = _extract_pdf_text(pdf_omitted)
         self.assertIn("Deterministic decision details unavailable", txt_omitted)
-        self.assertIn("Authoritative decision object was not supplied by caller.", txt_omitted)
-        self.assertIn("Legacy single-point telemetry guidance shown above", txt_omitted)
-        self.assertNotIn("failed structural or consistency validation", txt_omitted)
+        self.assertIn("no authoritative maintenance decision or maintenance clearance is being asserted", txt_omitted)
+        self.assertIn("Authoritative deterministic maintenance decision was not supplied", txt_omitted)
+        self.assertNotIn("Continue routine monitoring.", txt_omitted)
+        self.assertNotIn("Legacy single-point telemetry guidance shown above", txt_omitted)
 
-        # 2. Explicit None preserves legacy behaviour identically
+        # 2. Explicit None fails closed identically
         with patch("google.genai.Client") as mock_client:
             pdf_none = generate_motor_report_pdf(analysis, maintenance_decision=None)
             mock_client.assert_not_called()
         txt_none = _extract_pdf_text(pdf_none)
         self.assertIn("Deterministic decision details unavailable", txt_none)
-        self.assertIn("Authoritative decision object was not supplied by caller.", txt_none)
-        self.assertIn("Legacy single-point telemetry guidance shown above", txt_none)
-        self.assertNotIn("failed structural or consistency validation", txt_none)
+        self.assertIn("no authoritative maintenance decision or maintenance clearance is being asserted", txt_none)
+        self.assertNotIn("Continue routine monitoring.", txt_none)
+        self.assertNotIn("Legacy single-point telemetry guidance shown above", txt_none)
 
         # 3. Valid decision renders unchanged authoritative PDF section (with optional Gemini advisory)
         gemini_ok = {
             "source": "gemini",
+            "motor_id": valid_dec["motor_id"],
+            "urgency": valid_dec["urgency"],
             "model": "gemini-3.5-flash-lite",
             "ai_explanation": "All channels remain within normal simulated bounds.",
         }

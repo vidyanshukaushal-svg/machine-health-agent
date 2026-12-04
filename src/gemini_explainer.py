@@ -36,6 +36,7 @@ from src.maintenance_decision import (
     DECISION_DISCLAIMER,
     URGENCY_LEVEL_ORDER,
     URGENCY_VERIFY_TELEMETRY,
+    validate_decision_payload,
 )
 from src.maintenance_explainer import generate_maintenance_explanation
 
@@ -1505,107 +1506,31 @@ def _validate_and_normalize_decision(decision):
         reason = f"missing required decision field(s): {', '.join(missing_keys)}"
         return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
 
-    for str_key in (
-        "motor_id",
-        "overall_status",
-        "urgency",
-        "persistence_status",
-        "detected_pattern",
-        "recommended_action",
-        "deterministic_summary",
-        "disclaimer",
-    ):
+    is_valid, reason = validate_decision_payload(
+        decision,
+        fair_min_threshold=_get_quality_fair_min_threshold(),
+        require_disclaimer=True,
+        require_nonempty_rationale=True,
+        require_nonempty_checklist=True,
+    )
+    if not is_valid:
+        return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
+
+    for str_key in ("persistence_status", "detected_pattern"):
         val = decision.get(str_key)
         if not isinstance(val, str) or not val.strip():
             reason = f"field '{str_key}' must be a non-empty string"
             return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
 
+    if not isinstance(decision.get("persistent_sensors"), list):
+        reason = "field 'persistent_sensors' must be a list of strings"
+        return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
+
     urgency = decision["urgency"].strip()
-    if urgency not in URGENCY_LEVEL_ORDER:
-        reason = f"unrecognized urgency value '{urgency}'"
-        return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
-
-    urgency_level = decision.get("urgency_level")
-    if isinstance(urgency_level, bool) or not isinstance(urgency_level, int):
-        reason = "field 'urgency_level' must be an integer matching URGENCY_LEVEL_ORDER"
-        return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
-    expected_level = URGENCY_LEVEL_ORDER[urgency]
-    if urgency_level != expected_level:
-        reason = (
-            f"contradictory urgency_level={urgency_level} for urgency='{urgency}' "
-            f"(expected {expected_level})"
-        )
-        return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
-
-    is_trusted = decision.get("is_analysis_trusted")
-    if not isinstance(is_trusted, bool):
-        reason = (
-            f"field 'is_analysis_trusted' must be a boolean "
-            f"(got {type(is_trusted).__name__})"
-        )
-        return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
-
-    q_score = decision.get("data_quality_score")
-    if q_score is not None:
-        if (
-            isinstance(q_score, bool)
-            or not isinstance(q_score, (int, float))
-            or not math.isfinite(float(q_score))
-            or float(q_score) < 0.0
-            or float(q_score) > 100.0
-        ):
-            reason = f"field 'data_quality_score' must be None or finite 0-100 (got {q_score!r})"
-            return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
-        q_score = float(q_score)
-
-    q_cat = decision.get("data_quality_category")
-    if q_cat is not None:
-        if not isinstance(q_cat, str) or q_cat.strip() not in _ALLOWED_QUALITY_CATEGORIES:
-            reason = f"field 'data_quality_category' is unrecognized ({q_cat!r})"
-            return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
-        q_cat = q_cat.strip()
-
-    fair_min = _get_quality_fair_min_threshold()
-    if is_trusted and (
-        q_cat in ("Poor", "Insufficient Data")
-        or (q_score is not None and q_score < fair_min)
-    ):
-        reason = (
-            f"contradictory trust metadata: is_analysis_trusted=True conflicts with "
-            f"quality category/score ({q_cat!r}, {q_score!r})"
-        )
-        return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
-
-    for list_key, require_nonempty in (
-        ("persistent_sensors", False),
-        ("evidence", True),
-        ("reasoning", True),
-        ("conflicting_evidence", False),
-    ):
-        raw_list = decision.get(list_key)
-        if not isinstance(raw_list, list):
-            reason = f"field '{list_key}' must be a list of strings"
-            return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
-        if require_nonempty and not raw_list:
-            reason = f"field '{list_key}' must not be empty"
-            return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
-        for item in raw_list:
-            if not isinstance(item, str) or not item.strip():
-                reason = f"field '{list_key}' must contain non-empty strings only"
-                return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
-
-    raw_checklist = decision.get("inspection_checklist")
-    if not isinstance(raw_checklist, list) or not raw_checklist:
-        reason = "field 'inspection_checklist' must be a non-empty list of step dicts"
-        return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
-    for step in raw_checklist:
-        if not isinstance(step, dict) or not _CHECKLIST_ITEM_KEYS.issubset(step.keys()):
-            reason = "each inspection_checklist entry must be a dict with category, priority, check, trigger_reason"
-            return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
-        for req_k in _CHECKLIST_ITEM_KEYS:
-            if not isinstance(step.get(req_k), str) or not step[req_k].strip():
-                reason = f"inspection_checklist step field '{req_k}' must be a non-empty string"
-                return _build_untrusted_fallback_decision(safe_motor_id, reason), reason
+    urgency_level = decision["urgency_level"]
+    is_trusted = decision["is_analysis_trusted"]
+    q_score = float(decision["data_quality_score"]) if decision.get("data_quality_score") is not None else None
+    q_cat = decision["data_quality_category"].strip() if decision.get("data_quality_category") is not None else None
 
     raw_service = decision.get("service_context")
     if not isinstance(raw_service, dict):
@@ -1635,7 +1560,7 @@ def _validate_and_normalize_decision(decision):
         "evidence": list(decision["evidence"]),
         "reasoning": list(decision["reasoning"]),
         "conflicting_evidence": list(decision["conflicting_evidence"]),
-        "inspection_checklist": deepcopy(raw_checklist),
+        "inspection_checklist": deepcopy(decision["inspection_checklist"]),
         "service_context": deepcopy(raw_service),
         "disclaimer": decision["disclaimer"].strip(),
     }

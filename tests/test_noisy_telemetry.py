@@ -898,6 +898,8 @@ class TestIntermittentSignalsAndRecoveryNoisyTelemetry(unittest.TestCase):
             self.assertEqual(dec_rev["urgency"], URGENCY_ROUTINE_MONITORING)
             valid_gemini = {
                 "source": "gemini",
+                "motor_id": dec_rev["motor_id"],
+                "urgency": dec_rev["urgency"],
                 "model": "gemini-mock",
                 "ai_explanation": "VERIFIED_RECOVERY_ADVISORY_SUMMARY",
             }

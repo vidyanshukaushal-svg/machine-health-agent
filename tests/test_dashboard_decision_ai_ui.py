@@ -118,7 +118,7 @@ class TestDashboardDecisionAIUI(unittest.TestCase):
             cache_entry = next(
                 v
                 for k, v in at.session_state["ai_explanations"].items()
-                if k.endswith("::Motor_02")
+                if "::Motor_02::" in k or k.endswith("::Motor_02")
             )
             self.assertEqual(cache_entry["source"], "gemini")
             self.assertEqual(cache_entry["ai_explanation"], contradictory_ai)

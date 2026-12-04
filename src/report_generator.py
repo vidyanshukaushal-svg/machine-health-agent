@@ -33,6 +33,7 @@ from src.maintenance_decision import (
     URGENCY_ROUTINE_MONITORING,
     URGENCY_URGENT_REVIEW,
     URGENCY_VERIFY_TELEMETRY,
+    validate_decision_payload,
 )
 from src.maintenance_explainer import generate_maintenance_explanation
 from src.maintenance_priority import rank_fleet_priorities
@@ -250,110 +251,45 @@ def _format_safe_decision_error(error_reason, max_chars=160):
     return _safe_text(cleaned, default="")
 
 
-def _validate_and_normalize_decision_for_pdf(decision):
+def _validate_and_normalize_decision_for_pdf(decision, expected_motor_id=None):
     """Strictly validate an optional maintenance_decision dict for PDF rendering.
 
     Returns (normalized_dict_or_none, error_reason_or_none).
     Missing, malformed, or contradictory fields fail closed.
     """
-    if not isinstance(decision, dict) or not decision:
-        return None, "decision payload must be a non-empty dictionary"
-
-    required_keys = (
-        "motor_id",
-        "overall_status",
-        "urgency",
-        "urgency_level",
-        "is_analysis_trusted",
-        "deterministic_summary",
-        "recommended_action",
-        "reasoning",
-        "evidence",
-        "conflicting_evidence",
-        "inspection_checklist",
+    is_valid, err_reason = validate_decision_payload(
+        decision,
+        expected_motor_id=expected_motor_id,
+        fair_min_threshold=_get_pdf_fair_min_threshold(),
     )
-    missing = [k for k in required_keys if k not in decision]
-    if missing:
-        return None, f"missing required field(s): {', '.join(missing)}"
+    if not is_valid:
+        return None, err_reason
 
-    cleaned_strs = {}
-    for str_key in (
-        "motor_id",
-        "overall_status",
-        "urgency",
-        "deterministic_summary",
-        "recommended_action",
-    ):
-        val = decision.get(str_key)
-        if not isinstance(val, str):
-            return None, f"field '{str_key}' must be a non-empty string"
-        cleaned = _clean_pdf_text(val).strip()
-        if not cleaned:
-            return None, f"field '{str_key}' must be a non-empty string"
-        cleaned_strs[str_key] = cleaned
-
+    cleaned_strs = {
+        k: _clean_pdf_text(decision[k]).strip()
+        for k in (
+            "motor_id",
+            "overall_status",
+            "urgency",
+            "deterministic_summary",
+            "recommended_action",
+        )
+    }
     urgency = cleaned_strs["urgency"]
-    if urgency not in URGENCY_LEVEL_ORDER:
-        return None, "unrecognized urgency value"
-
-    urgency_level = decision.get("urgency_level")
-    if isinstance(urgency_level, bool) or not isinstance(urgency_level, int):
-        return None, "field 'urgency_level' must be an integer"
-    if urgency_level != URGENCY_LEVEL_ORDER[urgency]:
-        return None, f"contradictory urgency_level for urgency '{urgency}'"
-
-    is_trusted = decision.get("is_analysis_trusted")
-    if not isinstance(is_trusted, bool):
-        return None, "field 'is_analysis_trusted' must be a boolean"
-
-    q_score = decision.get("data_quality_score")
-    if q_score is not None:
-        if (
-            isinstance(q_score, bool)
-            or not isinstance(q_score, (int, float))
-            or not math.isfinite(float(q_score))
-            or float(q_score) < 0.0
-            or float(q_score) > 100.0
-        ):
-            return None, "field 'data_quality_score' must be None or finite 0-100"
-        q_score = float(q_score)
-
-    q_cat = decision.get("data_quality_category")
-    if q_cat is not None:
-        if not isinstance(q_cat, str):
-            return None, "field 'data_quality_category' must be None or a recognized category"
-        q_cat_clean = _clean_pdf_text(q_cat).strip()
-        if q_cat_clean not in _ALLOWED_PDF_QUALITY_CATEGORIES:
-            return None, "unrecognized data_quality_category value"
-        q_cat = q_cat_clean
-
-    fair_min = _get_pdf_fair_min_threshold()
-    if is_trusted and (
-        q_cat in ("Poor", "Insufficient Data")
-        or (q_score is not None and q_score < fair_min)
-    ):
-        return None, "contradictory is_analysis_trusted=True with Poor/low quality metadata"
+    urgency_level = decision["urgency_level"]
+    is_trusted = decision["is_analysis_trusted"]
+    q_score = float(decision["data_quality_score"]) if decision.get("data_quality_score") is not None else None
+    q_cat = _clean_pdf_text(decision["data_quality_category"]).strip() if decision.get("data_quality_category") is not None else None
 
     persistence_status = decision.get("persistence_status")
     if persistence_status is not None:
-        if not isinstance(persistence_status, str) or not _clean_pdf_text(persistence_status).strip():
-            return None, "field 'persistence_status' must be a non-empty string when supplied"
         persistence_status = _clean_pdf_text(persistence_status).strip()
-
-    persistent_sensors_raw = decision.get("persistent_sensors")
-    persistent_sensors = []
-    if persistent_sensors_raw is not None:
-        if not isinstance(persistent_sensors_raw, list):
-            return None, "field 'persistent_sensors' must be a list of strings"
-        for item in persistent_sensors_raw:
-            if not isinstance(item, str) or not _clean_pdf_text(item).strip():
-                return None, "field 'persistent_sensors' must contain non-empty strings"
-            persistent_sensors.append(_clean_pdf_text(item).strip())
-
+    persistent_sensors = [
+        _clean_pdf_text(item).strip()
+        for item in (decision.get("persistent_sensors") or [])
+    ]
     detected_pattern = decision.get("detected_pattern")
     if detected_pattern is not None:
-        if not isinstance(detected_pattern, str) or not _clean_pdf_text(detected_pattern).strip():
-            return None, "field 'detected_pattern' must be a non-empty string when supplied"
         detected_pattern = _clean_pdf_text(detected_pattern).strip()
 
     cleaned_lists = {}
@@ -432,7 +368,7 @@ def generate_motor_report_pdf(
         else motor_analysis.get("data_quality")
     )
 
-    motor_name = str(motor_analysis.get("motor_name") or "Unknown Motor")
+    motor_name = str(motor_analysis.get("motor_name") or motor_analysis.get("motor_id") or "Unknown Motor")
     overall_status = str(motor_analysis.get("overall_status") or "Insufficient Data")
     sensor_results = motor_analysis.get("sensor_results")
     if not isinstance(sensor_results, dict):
@@ -453,8 +389,15 @@ def generate_motor_report_pdf(
         explanation_payload if isinstance(explanation_payload, dict) else baseline
     )
     decision_supplied = maintenance_decision is not None
+    expected_motor = (
+        motor_name
+        if (motor_analysis.get("motor_name") or motor_analysis.get("motor_id"))
+        else None
+    )
     norm_decision, _decision_error = (
-        _validate_and_normalize_decision_for_pdf(maintenance_decision)
+        _validate_and_normalize_decision_for_pdf(
+            maintenance_decision, expected_motor_id=expected_motor
+        )
         if decision_supplied
         else (None, None)
     )
@@ -924,12 +867,30 @@ def generate_motor_report_pdf(
         "is_analysis_trusted", True
     )
     analysis_trusted_flag = motor_analysis.get("is_analysis_trusted") is not False
+    gemini_provenance_valid = True
+    if isinstance(explanation_payload, dict) and explanation_payload.get("source") == "gemini":
+        if norm_decision is None:
+            gemini_provenance_valid = False
+        else:
+            ai_motor = explanation_payload.get("motor_id")
+            ai_urgency = explanation_payload.get("urgency")
+            if (
+                not isinstance(ai_motor, str)
+                or not ai_motor.strip()
+                or ai_motor.strip() != norm_decision["motor_id"]
+                or not isinstance(ai_urgency, str)
+                or not ai_urgency.strip()
+                or ai_urgency.strip() != norm_decision["urgency"]
+            ):
+                gemini_provenance_valid = False
+
     allow_gemini_narrative = (
         norm_decision is not None
         and norm_decision["is_analysis_trusted"] is True
         and norm_decision["urgency"] != URGENCY_VERIFY_TELEMETRY
         and not quality_untrusted
         and analysis_trusted_flag
+        and gemini_provenance_valid
         and bool(clean_ai_text)
     )
 
@@ -980,23 +941,33 @@ def generate_motor_report_pdf(
                 section_style,
             )
         )
-        if decision_supplied and norm_decision is None:
+        if norm_decision is None:
             safe_reason = _format_safe_decision_error(_decision_error)
-            suppression_prefix = (
-                "Cached Gemini narrative was suppressed because the supplied maintenance decision failed validation"
-                if isinstance(explanation_payload, dict) and explanation_payload.get("source") == "gemini"
-                else "Supplied maintenance decision payload failed validation"
-            )
+            if decision_supplied:
+                suppression_prefix = (
+                    "Cached Gemini narrative was suppressed because the supplied maintenance decision failed validation"
+                    if isinstance(explanation_payload, dict) and explanation_payload.get("source") == "gemini"
+                    else "Supplied maintenance decision payload failed validation"
+                )
+            else:
+                suppression_prefix = (
+                    "Cached Gemini narrative was suppressed because an authoritative deterministic maintenance decision was not supplied"
+                    if isinstance(explanation_payload, dict) and explanation_payload.get("source") == "gemini"
+                    else "Authoritative deterministic maintenance decision was not supplied"
+                )
             reason_suffix = f" ({safe_reason})" if safe_reason else ""
             elements.append(
                 Paragraph(
                     f"<i>Note: {suppression_prefix}{reason_suffix}; no authoritative maintenance decision "
-                    "or clearance is being asserted from the unvalidated payload.</i>",
+                    "or clearance is being asserted. Regenerate the deterministic decision before taking action.</i>",
                     body_style,
                 )
             )
             summary_fallback = (
                 "Authoritative decision summary unavailable (supplied decision failed validation). "
+                if decision_supplied
+                else "Authoritative decision summary unavailable (deterministic decision was not supplied). "
+            ) + (
                 "Single-point telemetry observations shown for traceability only—not an authoritative "
                 "maintenance decision or clearance: " + " ".join(baseline["findings"])
             )
@@ -1005,7 +976,7 @@ def generate_motor_report_pdf(
                 elements.append(
                     Paragraph(
                         "<i>Note: Cached Gemini narrative was suppressed because an authoritative, "
-                        "trusted deterministic decision (non-verification urgency) is required.</i>",
+                        "trusted deterministic decision (non-verification urgency) matching the current decision is required.</i>",
                         body_style,
                     )
                 )
@@ -1020,11 +991,7 @@ def generate_motor_report_pdf(
                         body_style,
                     )
                 )
-            summary_fallback = (
-                norm_decision["deterministic_summary"]
-                if norm_decision is not None
-                else "Summary based on deterministic threshold checks: " + " ".join(baseline["findings"])
-            )
+            summary_fallback = norm_decision["deterministic_summary"]
         elements.append(Paragraph(_safe_text(summary_fallback), body_style))
 
     # 5. Recommended Maintenance Action
@@ -1040,7 +1007,7 @@ def generate_motor_report_pdf(
         else:
             action_bg = "#ECFDF5"
             action_border = "#10B981"
-    elif decision_supplied:
+    else:
         action_text = (
             "Deterministic decision details unavailable — no authoritative maintenance "
             "decision or maintenance clearance is being asserted. Verify raw telemetry "
@@ -1048,17 +1015,6 @@ def generate_motor_report_pdf(
         )
         action_bg = "#FEF2F2"
         action_border = "#EF4444"
-    else:
-        action_text = baseline["recommended_action"]
-        action_bg = "#ECFDF5"
-        action_border = "#10B981"
-        if quality_untrusted:
-            action_text = (
-                f"UNTRUSTED TELEMETRY — Verify sensor integrity and raw readings before acting "
-                f"on raw status '{overall_status}'. {effective_quality.get('trust_summary', '')}".strip()
-            )
-            action_bg = "#FEF2F2"
-            action_border = "#EF4444"
     action_box = Table(
         [[Paragraph(f"<b>{_safe_text(action_text)}</b>", body_style)]],
         colWidths=[7.2 * inch],
@@ -1076,11 +1032,11 @@ def generate_motor_report_pdf(
         )
     )
     elements.append(action_box)
-    if norm_decision is None and not decision_supplied:
+    if norm_decision is None:
         elements.append(
             Paragraph(
-                "<i>Note: Legacy single-point telemetry guidance shown above "
-                "(authoritative maintenance decision object was not supplied).</i>",
+                "<i>Note: Authoritative deterministic maintenance decision is unavailable or failed validation; "
+                "regenerate the deterministic decision before taking maintenance action.</i>",
                 body_style,
             )
         )

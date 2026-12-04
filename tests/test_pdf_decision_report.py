@@ -195,7 +195,9 @@ class TestPDFDecisionReport(unittest.TestCase):
         self.assertIn("Deterministic decision details unavailable", legacy_txt)
         self.assertIn("no authoritative maintenance decision or maintenance clearance is being asserted", legacy_txt)
         self.assertIn("Authoritative decision object was not supplied by caller", legacy_txt)
-        self.assertIn("Legacy single-point telemetry guidance", legacy_txt)
+        self.assertIn("Authoritative deterministic maintenance decision is unavailable or failed validation", legacy_txt)
+        self.assertNotIn("Continue routine monitoring.", legacy_txt)
+        self.assertNotIn("Legacy single-point telemetry guidance", legacy_txt)
 
         # 2. Malformed / contradictory supplied decisions must fail closed without Normal clearance
         bad_bool_lvl = deepcopy(valid_decision)
@@ -409,6 +411,8 @@ class TestPDFDecisionReport(unittest.TestCase):
         )
         gemini_payload = {
             "source": "gemini",
+            "motor_id": decision["motor_id"],
+            "urgency": decision["urgency"],
             "model": "gemini-3.5-flash-lite",
             "ai_explanation": contradictory_ai,
         }
