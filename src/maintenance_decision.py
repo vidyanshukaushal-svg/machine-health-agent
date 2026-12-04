@@ -335,6 +335,12 @@ def _resolve_quality_metadata(analysis, prio, data_quality):
             f"quality_score={q_score} (inferred '{inferred_cat_from_score}')."
         )
 
+    all_quality_absent = (
+        (not has_raw_score)
+        and (not has_raw_cat)
+        and (not has_explicit_trust)
+    )
+
     if explicit_trusted is False:
         is_trusted = False
         if not malformed_trust and not invalid_category and not invalid_score and (
@@ -363,6 +369,9 @@ def _resolve_quality_metadata(analysis, prio, data_quality):
             )
         else:
             is_trusted = True
+    elif all_quality_absent:
+        # Fail closed when score, category, and explicit trust flag are all absent
+        is_trusted = False
     else:
         is_trusted = not (untrusted_category or low_score or invalid_category or invalid_score)
 
@@ -371,6 +380,7 @@ def _resolve_quality_metadata(analysis, prio, data_quality):
         "quality_score": q_score,
         "quality_category": effective_cat,
         "explicit_category_missing": (not invalid_category) and q_cat is None and inferred_cat_from_score is not None,
+        "quality_metadata_missing": all_quality_absent,
         "trust_summary": str(trust_summary) if isinstance(trust_summary, str) and trust_summary.strip() else None,
         "contradictions": contradictions,
         "malformed_trust": malformed_trust,
@@ -776,6 +786,10 @@ def _build_evidence_lines(
         cat_part = quality_meta["quality_category"] or "Unknown"
         inferred_note = " (derived from quality score)" if quality_meta["explicit_category_missing"] else ""
         evidence.append(f"Data quality gate: {score_part} ({cat_part}{inferred_note}) — Analysis Trust: {trust_word}.")
+    elif quality_meta.get("quality_metadata_missing"):
+        evidence.append(
+            "Data quality gate: quality metadata unavailable (score, category, and trust flag omitted) — Analysis Trust marked UNTRUSTED."
+        )
     elif not quality_meta["is_analysis_trusted"]:
         evidence.append("Data quality gate: Analysis Trust marked UNTRUSTED.")
 
@@ -992,15 +1006,21 @@ def _build_inspection_checklist(
         or insufficient_sensors
     ):
         if not quality_meta["is_analysis_trusted"]:
+            if quality_meta.get("quality_metadata_missing"):
+                trust_label = "quality metadata unavailable"
+            elif quality_meta["quality_category"]:
+                trust_label = quality_meta["quality_category"]
+            else:
+                trust_label = "Untrusted"
             _add_item(
                 "Telemetry Verification",
                 "Required First",
                 "Inspect raw sensor log entries, wiring continuity, and transmitter health before scheduling mechanical repairs.",
-                f"Telemetry marked UNTRUSTED ({quality_meta['quality_category'] or 'Poor'}). "
+                f"Telemetry marked UNTRUSTED ({trust_label}). "
                 + (
                     f"Raw unverified anomalies seen on {', '.join(active_anomalous)}."
                     if active_anomalous
-                    else "Automated conclusions are blocked until valid readings are restored."
+                    else "Automated conclusions are blocked until valid readings and quality metadata are verified."
                 ),
             )
         if missing_expected_sensors:
@@ -1313,10 +1333,17 @@ def build_maintenance_decision(
     reasoning = []
     if urgency == URGENCY_VERIFY_TELEMETRY:
         if not quality_meta["is_analysis_trusted"]:
-            reasoning.append(
-                f"Urgency set to '{URGENCY_VERIFY_TELEMETRY}' because telemetry trust gate is False "
-                f"(quality category: {quality_meta['quality_category'] or 'Untrusted'})."
-            )
+            if quality_meta.get("quality_metadata_missing"):
+                reasoning.append(
+                    f"Urgency set to '{URGENCY_VERIFY_TELEMETRY}' because data-quality metadata "
+                    "(quality score, category, and trust flag) was not supplied; telemetry cannot be "
+                    "assumed trusted."
+                )
+            else:
+                reasoning.append(
+                    f"Urgency set to '{URGENCY_VERIFY_TELEMETRY}' because telemetry trust gate is False "
+                    f"(quality category: {quality_meta['quality_category'] or 'Unavailable / Untrusted'})."
+                )
         elif missing_expected_sensors:
             reasoning.append(
                 f"Urgency set to '{URGENCY_VERIFY_TELEMETRY}' because expected sensor coverage is incomplete "

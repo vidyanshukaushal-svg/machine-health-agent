@@ -238,6 +238,18 @@ def _get_pdf_fair_min_threshold():
     return 60.0
 
 
+def _format_safe_decision_error(error_reason, max_chars=160):
+    """Sanitize and bound a PDF decision validation error string safely."""
+    if not isinstance(error_reason, str):
+        return ""
+    cleaned = " ".join(_clean_pdf_text(error_reason).split()).strip()
+    if not cleaned:
+        return ""
+    if max_chars is not None and max_chars > 3 and len(cleaned) > max_chars:
+        cleaned = cleaned[: max_chars - 3].rstrip() + "..."
+    return _safe_text(cleaned, default="")
+
+
 def _validate_and_normalize_decision_for_pdf(decision):
     """Strictly validate an optional maintenance_decision dict for PDF rendering.
 
@@ -282,13 +294,13 @@ def _validate_and_normalize_decision_for_pdf(decision):
 
     urgency = cleaned_strs["urgency"]
     if urgency not in URGENCY_LEVEL_ORDER:
-        return None, f"unrecognized urgency '{urgency}'"
+        return None, "unrecognized urgency value"
 
     urgency_level = decision.get("urgency_level")
     if isinstance(urgency_level, bool) or not isinstance(urgency_level, int):
         return None, "field 'urgency_level' must be an integer"
     if urgency_level != URGENCY_LEVEL_ORDER[urgency]:
-        return None, f"contradictory urgency_level={urgency_level} for urgency '{urgency}'"
+        return None, f"contradictory urgency_level for urgency '{urgency}'"
 
     is_trusted = decision.get("is_analysis_trusted")
     if not isinstance(is_trusted, bool):
@@ -312,7 +324,7 @@ def _validate_and_normalize_decision_for_pdf(decision):
             return None, "field 'data_quality_category' must be None or a recognized category"
         q_cat_clean = _clean_pdf_text(q_cat).strip()
         if q_cat_clean not in _ALLOWED_PDF_QUALITY_CATEGORIES:
-            return None, f"unrecognized data_quality_category '{q_cat_clean}'"
+            return None, "unrecognized data_quality_category value"
         q_cat = q_cat_clean
 
     fair_min = _get_pdf_fair_min_threshold()
@@ -796,9 +808,11 @@ def generate_motor_report_pdf(
             "maintenance decision or maintenance clearance is being asserted.</b>"
         )
         if decision_supplied:
+            safe_reason = _format_safe_decision_error(_decision_error)
             unavailable_msg += (
-                " Supplied decision payload failed structural or consistency validation; "
-                "manual engineering verification is required."
+                " Supplied decision payload failed structural or consistency validation"
+                + (f" ({safe_reason})" if safe_reason else "")
+                + "; manual engineering verification is required."
             )
         else:
             unavailable_msg += (
@@ -966,30 +980,51 @@ def generate_motor_report_pdf(
                 section_style,
             )
         )
-        if isinstance(explanation_payload, dict) and explanation_payload.get("source") == "gemini":
+        if decision_supplied and norm_decision is None:
+            safe_reason = _format_safe_decision_error(_decision_error)
+            suppression_prefix = (
+                "Cached Gemini narrative was suppressed because the supplied maintenance decision failed validation"
+                if isinstance(explanation_payload, dict) and explanation_payload.get("source") == "gemini"
+                else "Supplied maintenance decision payload failed validation"
+            )
+            reason_suffix = f" ({safe_reason})" if safe_reason else ""
             elements.append(
                 Paragraph(
-                    "<i>Note: Cached Gemini narrative was suppressed because an authoritative, "
-                    "trusted deterministic decision (non-verification urgency) is required.</i>",
+                    f"<i>Note: {suppression_prefix}{reason_suffix}; no authoritative maintenance decision "
+                    "or clearance is being asserted from the unvalidated payload.</i>",
                     body_style,
                 )
             )
-        elif (
-            isinstance(explanation_payload, dict)
-            and isinstance(explanation_payload.get("error"), str)
-            and _clean_pdf_text(explanation_payload.get("error")).strip()
-        ):
-            elements.append(
-                Paragraph(
-                    f"<i>Note: {_safe_text(explanation_payload.get('error'))}</i>",
-                    body_style,
-                )
+            summary_fallback = (
+                "Authoritative decision summary unavailable (supplied decision failed validation). "
+                "Single-point telemetry observations shown for traceability only—not an authoritative "
+                "maintenance decision or clearance: " + " ".join(baseline["findings"])
             )
-        summary_fallback = (
-            norm_decision["deterministic_summary"]
-            if norm_decision is not None
-            else "Summary based on deterministic threshold checks: " + " ".join(baseline["findings"])
-        )
+        else:
+            if isinstance(explanation_payload, dict) and explanation_payload.get("source") == "gemini":
+                elements.append(
+                    Paragraph(
+                        "<i>Note: Cached Gemini narrative was suppressed because an authoritative, "
+                        "trusted deterministic decision (non-verification urgency) is required.</i>",
+                        body_style,
+                    )
+                )
+            elif (
+                isinstance(explanation_payload, dict)
+                and isinstance(explanation_payload.get("error"), str)
+                and _clean_pdf_text(explanation_payload.get("error")).strip()
+            ):
+                elements.append(
+                    Paragraph(
+                        f"<i>Note: {_safe_text(explanation_payload.get('error'))}</i>",
+                        body_style,
+                    )
+                )
+            summary_fallback = (
+                norm_decision["deterministic_summary"]
+                if norm_decision is not None
+                else "Summary based on deterministic threshold checks: " + " ".join(baseline["findings"])
+            )
         elements.append(Paragraph(_safe_text(summary_fallback), body_style))
 
     # 5. Recommended Maintenance Action

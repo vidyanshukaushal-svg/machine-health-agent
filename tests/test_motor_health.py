@@ -312,6 +312,9 @@ class TestReportGenerator(unittest.TestCase):
         from src.maintenance_decision import build_maintenance_decision
 
         analysis = self._make_sample_analysis("Motor_02", "Critical")
+        analysis["is_analysis_trusted"] = True
+        analysis["quality_score"] = 95.0
+        analysis["quality_category"] = "Good"
         decision = build_maintenance_decision(
             analysis,
             history={"motor_id": "Motor_02", "reading_count": 5},

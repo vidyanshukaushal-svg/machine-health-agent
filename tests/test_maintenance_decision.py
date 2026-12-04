@@ -293,6 +293,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
                 "vibration": "Anomaly Detected",
                 "rpm": "Normal Behaviour",
             },
+            "is_analysis_trusted": True,
         }
         dec_min = build_maintenance_decision(minimal)
         self.assertEqual(dec_min["urgency"], URGENCY_PRIORITY_INSPECTION)
