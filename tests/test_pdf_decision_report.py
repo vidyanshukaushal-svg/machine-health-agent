@@ -26,6 +26,7 @@ from src.maintenance_decision import (
     URGENCY_URGENT_REVIEW,
     URGENCY_VERIFY_TELEMETRY,
     build_maintenance_decision,
+    build_maintenance_decision_legacy_compat,
 )
 from src.maintenance_priority import assess_motor_priority
 from src.motor_analysis import analyze_motor_with_quality
@@ -111,7 +112,7 @@ class TestPDFDecisionReport(unittest.TestCase):
             "quality_score": 95.0,
             "quality_category": "Good",
         }
-        decision = build_maintenance_decision(
+        decision = build_maintenance_decision_legacy_compat(
             analysis,
             history={
                 "motor_id": "Motor_ESC",
@@ -518,7 +519,7 @@ class TestPDFDecisionReport(unittest.TestCase):
         self.assertIn(b"Rule-Based Maintenance Explanation", pdf_untrust)
 
         # 4. Verify Telemetry First decision (even when is_analysis_trusted=True) suppresses Gemini
-        verify_dec = build_maintenance_decision(
+        verify_dec = build_maintenance_decision_legacy_compat(
             {
                 "motor_name": "Motor_MissingCh",
                 "overall_status": "Insufficient Data",

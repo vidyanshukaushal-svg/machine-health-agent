@@ -45,6 +45,19 @@ DEFAULT_QUALITY_CONFIG = {
         "vibration": 5,
         "rpm": 5,
     },
+    # Sensor-specific provisional trailing-flatline heuristics (recovery caution only)
+    "provisional_flatline_min_consecutive": {
+        "temperature": 3,
+        "vibration": 2,
+        "rpm": 4,
+    },
+    "provisional_flatline_tolerance": {
+        "temperature": 0.0,
+        "vibration": 0.0,
+        "rpm": 0.0,
+    },
+    # Global consecutive clean observations required to release historical count penalties / trust
+    "recovery_min_consecutive_clean_rows": 12,
     # Optional per-sensor value tolerance for consecutive identical checks
     "flatline_tolerance": {
         "temperature": 0.0,
@@ -231,13 +244,16 @@ def _classify_cells(work_df, source_timezone=None):
         if has_ts_col:
             raw_ts = row["timestamp"]
             if _is_missing_value(raw_ts):
-                missing_items.append({"row_index": orig_idx, "column": "timestamp", "raw_value": None})
+                missing_items.append(
+                    {"row_index": orig_idx, "row_position": row_pos, "column": "timestamp", "raw_value": None}
+                )
             else:
                 ts_val = norm_timestamps[row_pos]
                 if ts_val is None:
                     invalid_items.append(
                         {
                             "row_index": orig_idx,
+                            "row_position": row_pos,
                             "column": "timestamp",
                             "raw_value": _format_raw_value(raw_ts),
                         }
@@ -248,7 +264,9 @@ def _classify_cells(work_df, source_timezone=None):
         if "motor_id" in work_df.columns:
             raw_mid = row["motor_id"]
             if _is_missing_value(raw_mid):
-                missing_items.append({"row_index": orig_idx, "column": "motor_id", "raw_value": None})
+                missing_items.append(
+                    {"row_index": orig_idx, "row_position": row_pos, "column": "motor_id", "raw_value": None}
+                )
             else:
                 row_record["motor_id"] = str(raw_mid).strip()
 
@@ -258,7 +276,9 @@ def _classify_cells(work_df, source_timezone=None):
             raw_val = row[sensor]
             row_record["raw_sensors"][sensor] = _format_raw_value(raw_val)
             if _is_missing_value(raw_val):
-                missing_items.append({"row_index": orig_idx, "column": sensor, "raw_value": None})
+                missing_items.append(
+                    {"row_index": orig_idx, "row_position": row_pos, "column": sensor, "raw_value": None}
+                )
                 row_record["sensors"][sensor] = None
             else:
                 num_val = _parse_finite_float(raw_val)
@@ -266,6 +286,7 @@ def _classify_cells(work_df, source_timezone=None):
                     invalid_items.append(
                         {
                             "row_index": orig_idx,
+                            "row_position": row_pos,
                             "column": sensor,
                             "raw_value": _format_raw_value(raw_val),
                         }
@@ -309,6 +330,7 @@ def _check_duplicates(parsed_rows):
             exact_duplicates.append(
                 {
                     "row_index": rec["row_index"],
+                    "row_position": rec["row_position"],
                     "first_row_index": seen_exact[signature],
                     "timestamp": rec["timestamp"].strftime("%Y-%m-%d %H:%M:%S")
                     if rec["timestamp"] is not None
@@ -329,6 +351,7 @@ def _check_duplicates(parsed_rows):
                 {
                     "timestamp": ts.strftime("%Y-%m-%d %H:%M:%S"),
                     "row_indices": [item["row_index"] for item in group],
+                    "row_positions": [item["row_position"] for item in group],
                     "occurrence_count": len(group),
                     "detail": (
                         f"{len(group)} conflicting records share timestamp "
@@ -596,6 +619,7 @@ def _check_flatlines(plausible_series_by_sensor, config):
                         "repeated_value": start_pt["value"],
                         "start_timestamp": start_pt["timestamp_str"],
                         "end_timestamp": end_pt["timestamp_str"],
+                        "row_positions": [pt["row_position"] for pt in points[run_start:idx]],
                         "classification": "suspected_flatline",
                         "detail": (
                             f"Suspected flatline in {sensor}: {run_len} consecutive identical "
@@ -607,6 +631,302 @@ def _check_flatlines(plausible_series_by_sensor, config):
             run_start = idx
 
     return flatlines
+
+
+TRUST_RECOVERY_REQUIRED_CATEGORIES = ("implausible_readings",)
+PENALTY_RELEASE_CATEGORIES = (
+    "implausible_readings",
+    "timestamp_gaps",
+    "suspected_flatlines",
+    "sudden_spikes",
+    "exact_duplicate_records",
+    "duplicate_timestamps",
+)
+ALLOWED_RECOVERY_RESET_REASONS = frozenset({
+    "no_data",
+    "no_ordered_rows",
+    "timestamp_integrity_failed",
+    "conflicting_or_invalid_timestamp",
+    "exact_duplicate_record",
+    "missing_motor_id",
+    "missing_sensor_channel",
+    "suspected_flatline",
+    "provisional_trailing_flatline",
+    "sudden_spike_or_burst",
+    "timestamp_gap",
+    "missing_invalid_or_implausible_sensor",
+    "current_freshness_stale",
+})
+
+
+def _resolve_provisional_threshold(raw_val, confirmed_min, default_val):
+    """Validate sensor-specific provisional minimum length; disable if >= confirmed_min."""
+    if isinstance(raw_val, bool) or not isinstance(raw_val, int):
+        val = default_val
+    elif raw_val < 2:
+        val = default_val
+    else:
+        val = raw_val
+    if val >= confirmed_min:
+        return None
+    return val
+
+
+def _resolve_provisional_tolerance(raw_val, default_val=0.0):
+    """Validate sensor-specific provisional tolerance into a finite non-negative float."""
+    if isinstance(raw_val, bool) or not isinstance(raw_val, (int, float)):
+        return default_val
+    try:
+        val = float(raw_val)
+    except (OverflowError, TypeError, ValueError):
+        return default_val
+    if not math.isfinite(val) or val < 0.0:
+        return default_val
+    return val
+
+
+def _detect_provisional_trailing_flatlines(plausible_series_by_sensor, ordered_rows, config):
+    """Identify unconfirmed trailing flatline runs anchored at the true chronological tail."""
+    if not ordered_rows or len(ordered_rows) < 2:
+        return set(), []
+
+    latest_rec = ordered_rows[-1]
+    latest_row_pos = latest_rec["row_position"]
+    latest_ordered_pos = len(ordered_rows) - 1
+
+    confirmed_map = config.get("flatline_min_consecutive", {})
+    prov_min_map = config.get("provisional_flatline_min_consecutive", {})
+    prov_tol_map = config.get("provisional_flatline_tolerance", {})
+    fallback_tol_map = config.get("flatline_tolerance", {})
+    default_prov_mins = {"temperature": 3, "vibration": 2, "rpm": 4}
+
+    provisional_positions = set()
+    provisional_details = []
+
+    for sensor, points in plausible_series_by_sensor.items():
+        if not points:
+            continue
+        confirmed_min = int(confirmed_map.get(sensor, 5))
+        prov_min = _resolve_provisional_threshold(
+            prov_min_map.get(sensor, default_prov_mins.get(sensor, 3)),
+            confirmed_min,
+            default_prov_mins.get(sensor, 3),
+        )
+        if prov_min is None:
+            continue
+
+        # Must match the true chronological tail of ordered_rows
+        tail_pt = points[-1]
+        if tail_pt["row_position"] != latest_row_pos or tail_pt["ordered_pos"] != latest_ordered_pos:
+            continue
+
+        tol = _resolve_provisional_tolerance(
+            prov_tol_map.get(sensor, fallback_tol_map.get(sensor, 0.0)),
+            0.0,
+        )
+        tail_val = tail_pt["value"]
+        run_start = len(points) - 1
+        while run_start > 0:
+            prev_pt = points[run_start - 1]
+            curr_pt = points[run_start]
+            if curr_pt["ordered_pos"] - prev_pt["ordered_pos"] != 1:
+                break
+            if abs(prev_pt["value"] - tail_val) > tol:
+                break
+            run_start -= 1
+
+        run_len = len(points) - run_start
+        if prov_min <= run_len < confirmed_min:
+            run_positions = [pt["row_position"] for pt in points[run_start:]]
+            provisional_positions.update(run_positions)
+            provisional_details.append(
+                {
+                    "sensor": sensor,
+                    "trailing_count": run_len,
+                    "provisional_threshold": prov_min,
+                    "confirmed_threshold": confirmed_min,
+                    "row_positions": run_positions,
+                }
+            )
+
+    return provisional_positions, provisional_details
+
+
+def _evaluate_global_recovery(
+    ordered_rows,
+    work_columns,
+    active_config,
+    timestamp_integrity_failed,
+    conflicting_ts_strs,
+    missing_or_invalid_row_positions,
+    implausible_row_positions,
+    exact_duplicate_row_positions,
+    conflicting_duplicate_row_positions,
+    flatline_row_positions,
+    spike_row_positions,
+    provisional_flatline_row_positions,
+    issue_counts,
+    freshness_finding,
+):
+    """Evaluate 12-observation global recovery, latest-row validity, and metadata invariants."""
+    raw_req = active_config.get("recovery_min_consecutive_clean_rows", 12)
+    required = (
+        raw_req
+        if isinstance(raw_req, int) and not isinstance(raw_req, bool) and raw_req >= 1
+        else 12
+    )
+
+    recovery_required_for_trust = bool(
+        active_config.get("untrust_on_implausible", True)
+        and any(issue_counts.get(cat, 0) > 0 for cat in TRUST_RECOVERY_REQUIRED_CATEGORIES)
+    )
+    recovery_required_for_penalty_release = any(
+        issue_counts.get(cat, 0) > 0 for cat in PENALTY_RELEASE_CATEGORIES
+    )
+    current_freshness_valid = bool(freshness_finding is None)
+    provisional_active = bool(provisional_flatline_row_positions)
+
+    if not ordered_rows:
+        return {
+            "required_clean_streak": required,
+            "consecutive_clean_observations": 0,
+            "max_clean_streak_observed": 0,
+            "recovery_achieved": False,
+            "latest_observation_valid": False,
+            "current_freshness_valid": current_freshness_valid,
+            "historical_penalties_released": False,
+            "last_reset_reason": "timestamp_integrity_failed" if timestamp_integrity_failed else "no_ordered_rows",
+            "recovery_required_for_trust": recovery_required_for_trust,
+            "recovery_required_for_penalty_release": recovery_required_for_penalty_release,
+            "provisional_trailing_flatline_active": False,
+        }
+
+    limits = active_config["plausibility_limits"]
+    expected_interval = float(active_config["expected_sampling_interval_seconds"])
+    max_gap = expected_interval * float(active_config["max_timestamp_gap_multiplier"])
+    gap_enabled = bool(active_config["enable_gap_check"]) and expected_interval > 0
+    has_all_channels = all(col in work_columns for col in NUMERIC_COLUMNS)
+    has_motor_id_col = "motor_id" in work_columns
+
+    gap_row_positions = set()
+    if gap_enabled:
+        for idx in range(1, len(ordered_rows)):
+            prev_ts = ordered_rows[idx - 1]["timestamp"]
+            curr_ts = ordered_rows[idx]["timestamp"]
+            gap_sec = (
+                safe_elapsed_seconds(curr_ts, prev_ts)
+                if prev_ts is not None and curr_ts is not None
+                else None
+            )
+            if gap_sec is None or gap_sec > max_gap:
+                gap_row_positions.add(ordered_rows[idx]["row_position"])
+
+    latest_rec = ordered_rows[-1]
+    latest_row_pos = latest_rec["row_position"]
+    latest_sensors_valid = bool(
+        has_all_channels
+        and (not has_motor_id_col or bool(latest_rec.get("motor_id")))
+        and all(
+            latest_rec["sensors"].get(sensor) is not None
+            and (
+                limits[sensor][0]
+                <= latest_rec["sensors"][sensor]
+                <= limits[sensor][1]
+            )
+            for sensor in NUMERIC_COLUMNS
+        )
+    )
+    latest_row_quality_valid = bool(
+        latest_row_pos not in missing_or_invalid_row_positions
+        and latest_row_pos not in implausible_row_positions
+        and latest_row_pos not in exact_duplicate_row_positions
+        and latest_row_pos not in conflicting_duplicate_row_positions
+        and latest_row_pos not in gap_row_positions
+        and latest_row_pos not in flatline_row_positions
+        and latest_row_pos not in spike_row_positions
+    )
+    latest_observation_valid = bool(
+        (not timestamp_integrity_failed)
+        and latest_sensors_valid
+        and current_freshness_valid
+        and latest_row_quality_valid
+    )
+
+    streak = 0
+    max_streak = 0
+    last_reset_reason = None
+
+    for rec in ordered_rows:
+        row_pos = rec["row_position"]
+        ts = rec["timestamp"]
+        ts_str = ts.strftime("%Y-%m-%d %H:%M:%S") if ts is not None else None
+
+        reset_reason = None
+        if ts is None or ts_str in conflicting_ts_strs or row_pos in conflicting_duplicate_row_positions:
+            reset_reason = "conflicting_or_invalid_timestamp"
+        elif row_pos in exact_duplicate_row_positions:
+            reset_reason = "exact_duplicate_record"
+        elif has_motor_id_col and not rec.get("motor_id"):
+            reset_reason = "missing_motor_id"
+        elif not has_all_channels:
+            reset_reason = "missing_sensor_channel"
+        elif row_pos in flatline_row_positions:
+            reset_reason = "suspected_flatline"
+        elif row_pos in provisional_flatline_row_positions:
+            reset_reason = "provisional_trailing_flatline"
+        elif row_pos in spike_row_positions:
+            reset_reason = "sudden_spike_or_burst"
+        elif row_pos in gap_row_positions:
+            reset_reason = "timestamp_gap"
+        elif row_pos in missing_or_invalid_row_positions or row_pos in implausible_row_positions:
+            reset_reason = "missing_invalid_or_implausible_sensor"
+        else:
+            for sensor in NUMERIC_COLUMNS:
+                val = rec["sensors"].get(sensor)
+                low, high = limits[sensor]
+                if val is None or not (low <= val <= high):
+                    reset_reason = "missing_invalid_or_implausible_sensor"
+                    break
+
+        if reset_reason is not None:
+            streak = 0
+            last_reset_reason = reset_reason
+        else:
+            streak += 1
+            if streak > max_streak:
+                max_streak = streak
+
+    if timestamp_integrity_failed:
+        streak = 0
+        last_reset_reason = "timestamp_integrity_failed"
+    elif not current_freshness_valid:
+        streak = 0
+        last_reset_reason = "current_freshness_stale"
+
+    recovery_achieved = bool(
+        (not timestamp_integrity_failed)
+        and current_freshness_valid
+        and latest_observation_valid
+        and (not provisional_active)
+        and (streak >= required)
+    )
+    historical_penalties_released = bool(
+        recovery_achieved and recovery_required_for_penalty_release
+    )
+
+    return {
+        "required_clean_streak": required,
+        "consecutive_clean_observations": streak,
+        "max_clean_streak_observed": max_streak,
+        "recovery_achieved": recovery_achieved,
+        "latest_observation_valid": latest_observation_valid,
+        "current_freshness_valid": current_freshness_valid,
+        "historical_penalties_released": historical_penalties_released,
+        "last_reset_reason": last_reset_reason,
+        "recovery_required_for_trust": recovery_required_for_trust,
+        "recovery_required_for_penalty_release": recovery_required_for_penalty_release,
+        "provisional_trailing_flatline_active": provisional_active,
+    }
 
 
 def _check_staleness(ordered_rows, config, reference_time):
@@ -686,9 +1006,16 @@ def _compute_score_and_breakdown(
     total_cells_checked,
     issue_counts,
     config,
+    recovery_info=None,
 ):
     """Calculate transparent, capped deductions with zero double counting."""
     weights = config["scoring"]
+    penalties_released = bool(
+        isinstance(recovery_info, dict)
+        and recovery_info.get("recovery_achieved") is True
+        and recovery_info.get("historical_penalties_released") is True
+    )
+    release_suffix = " (released after verified recovery)" if penalties_released else ""
 
     missing_count = issue_counts["missing_cells"]
     invalid_count = issue_counts["invalid_cells"]
@@ -709,30 +1036,42 @@ def _compute_score_and_breakdown(
         issue_counts["exact_duplicate_records"] * weights["exact_duplicate_record_penalty"]
         + issue_counts["duplicate_timestamps"] * weights["duplicate_timestamp_penalty"]
     )
-    dup_ded = round(min(weights["duplicates_max_penalty"], dup_raw), 2)
+    dup_ded = 0.0 if penalties_released else round(min(weights["duplicates_max_penalty"], dup_raw), 2)
 
-    implausible_ded = round(
-        min(
-            weights["implausible_max_penalty"],
-            issue_counts["implausible_readings"] * weights["implausible_penalty_per_reading"],
-        ),
-        2,
+    implausible_ded = (
+        0.0
+        if penalties_released
+        else round(
+            min(
+                weights["implausible_max_penalty"],
+                issue_counts["implausible_readings"] * weights["implausible_penalty_per_reading"],
+            ),
+            2,
+        )
     )
 
-    spike_ded = round(
-        min(
-            weights["spike_max_penalty"],
-            issue_counts["sudden_spikes"] * weights["spike_penalty_per_event"],
-        ),
-        2,
+    spike_ded = (
+        0.0
+        if penalties_released
+        else round(
+            min(
+                weights["spike_max_penalty"],
+                issue_counts["sudden_spikes"] * weights["spike_penalty_per_event"],
+            ),
+            2,
+        )
     )
 
-    stale_raw = (
-        issue_counts["suspected_flatlines"] * weights["flatline_penalty_per_event"]
-        + issue_counts["timestamp_gaps"] * weights["timestamp_gap_penalty_per_event"]
-        + (weights["freshness_stale_penalty"] if issue_counts["freshness_stale"] > 0 else 0.0)
+    hist_stale_raw = (
+        0.0
+        if penalties_released
+        else (
+            issue_counts["suspected_flatlines"] * weights["flatline_penalty_per_event"]
+            + issue_counts["timestamp_gaps"] * weights["timestamp_gap_penalty_per_event"]
+        )
     )
-    stale_ded = round(min(weights["stale_max_penalty"], stale_raw), 2)
+    current_stale_raw = weights["freshness_stale_penalty"] if issue_counts["freshness_stale"] > 0 else 0.0
+    stale_ded = round(min(weights["stale_max_penalty"], hist_stale_raw + current_stale_raw), 2)
 
     breakdown = [
         {
@@ -754,7 +1093,7 @@ def _compute_score_and_breakdown(
             "issue_count": issue_counts["exact_duplicate_records"] + issue_counts["duplicate_timestamps"],
             "formula": (
                 f"min(cap, exact*{weights['exact_duplicate_record_penalty']} + "
-                f"conflicting_ts*{weights['duplicate_timestamp_penalty']})"
+                f"conflicting_ts*{weights['duplicate_timestamp_penalty']}){release_suffix}"
             ),
             "deduction": dup_ded,
             "cap": weights["duplicates_max_penalty"],
@@ -762,14 +1101,14 @@ def _compute_score_and_breakdown(
         {
             "category": "Physical Plausibility",
             "issue_count": issue_counts["implausible_readings"],
-            "formula": f"min(cap, count * {weights['implausible_penalty_per_reading']})",
+            "formula": f"min(cap, count * {weights['implausible_penalty_per_reading']}){release_suffix}",
             "deduction": implausible_ded,
             "cap": weights["implausible_max_penalty"],
         },
         {
             "category": "Suspected Transient Spikes",
             "issue_count": issue_counts["sudden_spikes"],
-            "formula": f"min(cap, count * {weights['spike_penalty_per_event']})",
+            "formula": f"min(cap, count * {weights['spike_penalty_per_event']}){release_suffix}",
             "deduction": spike_ded,
             "cap": weights["spike_max_penalty"],
         },
@@ -783,7 +1122,7 @@ def _compute_score_and_breakdown(
             "formula": (
                 f"min(cap, flatlines*{weights['flatline_penalty_per_event']} + "
                 f"gaps*{weights['timestamp_gap_penalty_per_event']} + "
-                f"stale_ref*{weights['freshness_stale_penalty']})"
+                f"stale_ref*{weights['freshness_stale_penalty']}){release_suffix}"
             ),
             "deduction": stale_ded,
             "cap": weights["stale_max_penalty"],
@@ -854,6 +1193,19 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
                 "freshness_finding": None,
             },
             "freshness_check_status": "not_checked_no_data",
+            "recovery": {
+                "required_clean_streak": int(active_config.get("recovery_min_consecutive_clean_rows", 12)),
+                "consecutive_clean_observations": 0,
+                "max_clean_streak_observed": 0,
+                "recovery_achieved": False,
+                "latest_observation_valid": False,
+                "current_freshness_valid": False,
+                "historical_penalties_released": False,
+                "last_reset_reason": "no_data",
+                "recovery_required_for_trust": False,
+                "recovery_required_for_penalty_release": False,
+                "provisional_trailing_flatline_active": False,
+            },
             "settings_disclaimer": QUALITY_SETTINGS_DISCLAIMER,
         }
 
@@ -909,10 +1261,71 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
         "freshness_stale": 1 if stale_info["freshness_finding"] is not None else 0,
     }
 
+    missing_or_invalid_row_positions = {
+        item["row_position"]
+        for item in (audit["missing_items"] + audit["invalid_items"])
+        if "row_position" in item
+    }
+    implausible_row_positions = {
+        item["row_position"]
+        for item in implausible_items
+        if "row_position" in item
+    }
+    exact_duplicate_row_positions = {
+        item["row_position"]
+        for item in dup_info["exact_duplicate_records"]
+        if "row_position" in item
+    }
+    conflicting_duplicate_row_positions = {
+        rp
+        for item in dup_info["duplicate_timestamps"]
+        for rp in item.get("row_positions", ())
+    }
+    flatline_row_positions = {
+        rp
+        for item in flatline_items
+        for rp in item.get("row_positions", ())
+    }
+    spike_row_positions = set()
+    for item in spike_items:
+        if "row_position" in item and isinstance(item["row_position"], int):
+            spike_row_positions.add(item["row_position"])
+        for rp in item.get("row_positions", ()):
+            if isinstance(rp, int):
+                spike_row_positions.add(rp)
+
+    provisional_flatline_row_positions, _ = _detect_provisional_trailing_flatlines(
+        plausible_series, ordered_rows, active_config
+    )
+
+    recovery_info = _evaluate_global_recovery(
+        ordered_rows=ordered_rows,
+        work_columns=set(work_df.columns),
+        active_config=active_config,
+        timestamp_integrity_failed=timestamp_integrity_failed,
+        conflicting_ts_strs=conflicting_ts_strs,
+        missing_or_invalid_row_positions=missing_or_invalid_row_positions,
+        implausible_row_positions=implausible_row_positions,
+        exact_duplicate_row_positions=exact_duplicate_row_positions,
+        conflicting_duplicate_row_positions=conflicting_duplicate_row_positions,
+        flatline_row_positions=flatline_row_positions,
+        spike_row_positions=spike_row_positions,
+        provisional_flatline_row_positions=provisional_flatline_row_positions,
+        issue_counts=issue_counts,
+        freshness_finding=stale_info["freshness_finding"],
+    )
+
+    pre_release_score, _, _ = _compute_score_and_breakdown(
+        audit["total_cells_checked"],
+        issue_counts,
+        active_config,
+        recovery_info=None,
+    )
     score, total_deduction, breakdown = _compute_score_and_breakdown(
         audit["total_cells_checked"],
         issue_counts,
         active_config,
+        recovery_info=recovery_info,
     )
 
     # Fewer than 2 plausible readings on all channels means health baseline cannot be formed
@@ -926,13 +1339,20 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
         quality_category = "Poor"
 
     untrusted_due_to_implausible = bool(
-        active_config.get("untrust_on_implausible", True)
-        and issue_counts["implausible_readings"] > 0
+        recovery_info["recovery_required_for_trust"]
+        and (not recovery_info["recovery_achieved"])
     )
-    is_trusted = (
+    score_below_fair_before_release = pre_release_score < active_config["category_thresholds"]["fair_min"]
+    recovery_blocked_by_provisional = bool(
+        recovery_info["provisional_trailing_flatline_active"]
+        and (recovery_info["recovery_required_for_trust"] or score_below_fair_before_release)
+    )
+    is_trusted = bool(
         (quality_category in ("Good", "Fair"))
         and (not untrusted_due_to_implausible)
         and (not timestamp_integrity_failed)
+        and recovery_info["latest_observation_valid"]
+        and (not recovery_blocked_by_provisional)
     )
     if not is_trusted:
         confidence_level = "Untrusted"
@@ -1007,6 +1427,17 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
             f"detected {issue_counts['implausible_readings']} physically implausible reading(s) outside "
             "configured plausibility limits. Verify raw sensor telemetry before acting on health status."
         )
+    elif (not is_trusted) and quality_category in ("Good", "Fair"):
+        trust_summary = (
+            f"{quality_category} data quality (score {score}/100), but motor health analysis is UNTRUSTED: "
+            "latest observation or current freshness/recovery gate failed. Verify Telemetry First."
+        )
+    elif quality_category == "Good" and recovery_info["historical_penalties_released"]:
+        trust_summary = (
+            f"Good data quality (score {score}/100): historical quality issues occurred, "
+            f"but effective penalties and trust were restored after "
+            f"{recovery_info['consecutive_clean_observations']} consecutive clean observations."
+        )
     elif quality_category == "Good":
         trust_summary = (
             f"Good data quality (score {score}/100): telemetry checks support deterministic "
@@ -1054,6 +1485,7 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
             "freshness_finding": stale_info["freshness_finding"],
         },
         "freshness_check_status": stale_info["freshness_status"],
+        "recovery": recovery_info,
         "timestamp_integrity": {
             "latest_arrival_valid": ts_meta["latest_arrival_valid"],
             "all_invalid": ts_meta["all_invalid"],

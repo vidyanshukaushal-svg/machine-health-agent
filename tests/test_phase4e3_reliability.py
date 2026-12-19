@@ -273,15 +273,15 @@ class TestPhase4E3PersistenceAndAdaptiveBaseline(unittest.TestCase):
 
     def test_drift_pause_blocks_routine_monitoring_and_preserves_anchor(self):
         # Seed + 3 warm-up -> anchor = 60.0, then gradual ~1% steps push EMA past +10% drift (>= 66.0)
-        temps = [60.0, 60.0, 60.0, 60.0] + [68.5] * 25
+        temps = [60.0, 60.0, 60.0, 60.0] + [68.45 + 0.05 * (i % 3) for i in range(25)]
         ts = pd.date_range("2026-11-30 08:00:00", periods=len(temps), freq="10min")
         df = pd.DataFrame(
             {
                 "timestamp": ts,
                 "motor_id": ["M_DRIFT"] * len(temps),
                 "temperature": temps,
-                "vibration": [2.0] * len(temps),
-                "rpm": [1450] * len(temps),
+                "vibration": [2.0 + 0.02 * (i % 3) for i in range(len(temps))],
+                "rpm": [1450 + (i % 3) for i in range(len(temps))],
             }
         )
         hist = analyze_motor_history(df, "M_DRIFT")

@@ -417,14 +417,22 @@ def build_anomaly_timeline(motor_df, thresholds=None):
     return timeline
 
 
-def assess_sensor_trend(readings, sensor_name, tolerance=0.05):
+def assess_sensor_trend(readings, sensor_name, tolerance=0.05, plausibility_limits=None):
     """Assess whether a sensor series is Worsening, Improving, or Stable.
 
     For temperature and vibration, higher recent averages indicate worsening stress.
     For RPM, compares the magnitude of deviation from the earlier baseline rather
     than raw direction so both surges and drops count as worsening drift.
+    Physically implausible readings outside plausibility_limits are excluded so
+    sensor glitches do not fabricate false worsening or improving trends.
     """
     valid = _extract_valid_floats(readings if readings is not None else [])
+    limits = plausibility_limits if isinstance(plausibility_limits, dict) else DEFAULT_PLAUSIBILITY_LIMITS
+    bounds = limits.get(sensor_name) if isinstance(limits, dict) else None
+    if isinstance(bounds, (tuple, list)) and len(bounds) == 2:
+        low, high = bounds
+        if low is not None and high is not None:
+            valid = [v for v in valid if low <= v <= high]
     if len(valid) < TREND_MIN_READINGS:
         return {
             "sensor": sensor_name,
@@ -547,6 +555,7 @@ def analyze_motor_history(
         sensor = event["sensor"]
         anomaly_counts_by_sensor[sensor] = anomaly_counts_by_sensor.get(sensor, 0) + 1
 
+    limits = plausibility_limits if isinstance(plausibility_limits, dict) else DEFAULT_PLAUSIBILITY_LIMITS
     sensor_trends = {}
     for sensor in active_thresholds:
         trend_col = f"_trend_{sensor}"
@@ -556,7 +565,9 @@ def analyze_motor_history(
             readings = motor_df[sensor].tolist()
         else:
             readings = []
-        sensor_trends[sensor] = assess_sensor_trend(readings, sensor)
+        sensor_trends[sensor] = assess_sensor_trend(
+            readings, sensor, plausibility_limits=limits
+        )
 
     baseline_state = {}
     any_drift_paused = False

@@ -319,7 +319,7 @@ class TestRealisticFaultScenarios(unittest.TestCase):
         self.assertGreaterEqual(out_d4["quality"]["issue_counts"]["suspected_flatlines"], 1)
         self.assertEqual(out_d4["quality"]["quality_score"], 92.0)
         self.assertEqual(out_d4["quality"]["quality_category"], "Good")
-        self.assertTrue(out_d4["quality"]["is_analysis_trusted"])
+        self.assertFalse(out_d4["quality"]["is_analysis_trusted"])
         self.assertTrue(
             any("flatline" in f.lower() for f in out_d4["quality"]["findings"])
         )

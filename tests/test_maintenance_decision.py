@@ -29,6 +29,7 @@ from src.maintenance_decision import (
     URGENCY_URGENT_REVIEW,
     URGENCY_VERIFY_TELEMETRY,
     build_maintenance_decision,
+    build_maintenance_decision_legacy_compat,
 )
 from src.maintenance_priority import assess_motor_priority
 from src.motor_analysis import analyze_motor_with_quality
@@ -159,8 +160,8 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
             },
         }
 
-        dec_short = build_maintenance_decision(base_analysis, history=hist_short, persistence=pers_short)
-        dec_pers = build_maintenance_decision(base_analysis, history=hist_short, persistence=pers_long)
+        dec_short = build_maintenance_decision_legacy_compat(base_analysis, history=hist_short, persistence=pers_short)
+        dec_pers = build_maintenance_decision_legacy_compat(base_analysis, history=hist_short, persistence=pers_long)
         self.assertEqual(dec_pers["urgency"], URGENCY_URGENT_REVIEW)
         self.assertEqual(dec_short["urgency"], URGENCY_PRIORITY_INSPECTION)
         self.assertLess(dec_pers["urgency_level"], dec_short["urgency_level"])
@@ -179,7 +180,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
             "quality_score": 42.0,
             "quality_category": "Poor",
         }
-        dec_untrusted = build_maintenance_decision(untrusted_analysis)
+        dec_untrusted = build_maintenance_decision_legacy_compat(untrusted_analysis)
         self.assertEqual(dec_untrusted["urgency"], URGENCY_VERIFY_TELEMETRY)
         self.assertEqual(dec_untrusted["urgency_level"], 1)
         self.assertFalse(dec_untrusted["is_analysis_trusted"])
@@ -197,7 +198,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
             },
             "is_analysis_trusted": True,
         }
-        dec_ins = build_maintenance_decision(ins_analysis)
+        dec_ins = build_maintenance_decision_legacy_compat(ins_analysis)
         self.assertEqual(dec_ins["urgency"], URGENCY_VERIFY_TELEMETRY)
         self.assertEqual(dec_ins["detected_pattern"], "insufficient_telemetry")
         self.assertTrue(any("Incomplete channel coverage" in c for c in dec_ins["conflicting_evidence"]))
@@ -213,7 +214,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
             },
             "is_analysis_trusted": True,
         }
-        dec_zero = build_maintenance_decision(zero_analysis)
+        dec_zero = build_maintenance_decision_legacy_compat(zero_analysis)
         self.assertEqual(dec_zero["urgency"], URGENCY_VERIFY_TELEMETRY)
         self.assertEqual(dec_zero["detected_pattern"], "zero_baseline_telemetry")
         self.assertTrue(any("Zero Baseline" in item["trigger_reason"] for item in dec_zero["inspection_checklist"]))
@@ -246,7 +247,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
                 "vibration": {"is_persistent": True, "current_consecutive_anomalies": 0, "max_consecutive_anomalies": 3, "required_count": 3}
             },
         }
-        dec_rec = build_maintenance_decision(normal_analysis, history=hist_rec, persistence=pers_rec)
+        dec_rec = build_maintenance_decision_legacy_compat(normal_analysis, history=hist_rec, persistence=pers_rec)
         self.assertEqual(dec_rec["urgency"], URGENCY_PRIORITY_INSPECTION)
         self.assertEqual(dec_rec["detected_pattern"], "recovered_historical_persistence")
         self.assertTrue(any("Persistent Warning" in c and "Normal" in c for c in dec_rec["conflicting_evidence"]))
@@ -255,7 +256,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
         # Also verify Normal + non-persistent historical anomaly -> Elevated Watchlist
         pers_non = {"has_persistent_warning": False, "overall_persistence_status": "No Persistent Warning", "persistent_sensors": []}
         hist_minor = {"motor_id": "M_RECOV", "total_anomalies": 1, "anomaly_counts_by_sensor": {"vibration": 1}, "sensor_trends": {"vibration": {"direction": "Stable"}}}
-        dec_watch = build_maintenance_decision(normal_analysis, history=hist_minor, persistence=pers_non)
+        dec_watch = build_maintenance_decision_legacy_compat(normal_analysis, history=hist_minor, persistence=pers_non)
         self.assertEqual(dec_watch["urgency"], URGENCY_ELEVATED_WATCHLIST)
 
     def test_improving_trend_conflicting_with_critical_status(self):
@@ -279,7 +280,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
                 "rpm": {"direction": "Stable"},
             },
         }
-        dec = build_maintenance_decision(crit_analysis, history=hist_imp)
+        dec = build_maintenance_decision_legacy_compat(crit_analysis, history=hist_imp)
         self.assertEqual(dec["urgency"], URGENCY_URGENT_REVIEW)
         self.assertTrue(any("Improving trend" in c and "Critical" in c for c in dec["conflicting_evidence"]))
 
@@ -295,7 +296,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
             },
             "is_analysis_trusted": True,
         }
-        dec_min = build_maintenance_decision(minimal)
+        dec_min = build_maintenance_decision_legacy_compat(minimal)
         self.assertEqual(dec_min["urgency"], URGENCY_PRIORITY_INSPECTION)
         ev_str = "\n".join(dec_min["evidence"])
         self.assertNotIn("latest=", ev_str)
@@ -303,7 +304,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
 
         # 12. Malformed / None inputs degrade safely without raising
         for bad in (None, "not-a-dict", [], 123):
-            dec_bad = build_maintenance_decision(
+            dec_bad = build_maintenance_decision_legacy_compat(
                 bad,
                 history=bad,
                 trend_dynamics=bad,
@@ -381,7 +382,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
                 "sensor_results": present,
                 "is_analysis_trusted": True,
             }
-            dec = build_maintenance_decision(partial)
+            dec = build_maintenance_decision_legacy_compat(partial)
             self.assertEqual(dec["urgency"], URGENCY_VERIFY_TELEMETRY)
             self.assertEqual(dec["detected_pattern"], "incomplete_channel_coverage")
             self.assertTrue(any(missing_sensor in r for r in dec["reasoning"]))
@@ -455,7 +456,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
                 }
             },
         }
-        dec = build_maintenance_decision(analysis, history=hist_malformed, persistence=pers_malformed)
+        dec = build_maintenance_decision_legacy_compat(analysis, history=hist_malformed, persistence=pers_malformed)
         self.assertEqual(dec["urgency"], URGENCY_PRIORITY_INSPECTION)
         ev_text = "\n".join(dec["evidence"])
         self.assertIn("unavailable anomaly event(s)", ev_text)
@@ -484,7 +485,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
                 "vibration": {"is_persistent": False, "current_consecutive_anomalies": 1, "max_consecutive_anomalies": 1, "required_count": 3},
             },
         }
-        dec = build_maintenance_decision(analysis, persistence=pers)
+        dec = build_maintenance_decision_legacy_compat(analysis, persistence=pers)
         self.assertEqual(dec["urgency"], URGENCY_URGENT_REVIEW)
         self.assertTrue(any("Earlier persistent streak on temperature reset/recovered" in c for c in dec["conflicting_evidence"]))
 
@@ -501,14 +502,14 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
             "is_analysis_trusted": True,
         }
         pers_nodetail = {"has_persistent_warning": True, "overall_persistence_status": "Persistent Warning"}
-        dec_nd = build_maintenance_decision(normal_analysis, persistence=pers_nodetail)
+        dec_nd = build_maintenance_decision_legacy_compat(normal_analysis, persistence=pers_nodetail)
         self.assertEqual(dec_nd["urgency"], URGENCY_PRIORITY_INSPECTION)
         self.assertTrue(len(dec_nd["inspection_checklist"]) >= 2)  # LOTO + Persistent Anomaly Follow-Up
         self.assertIn("historical Persistent Warning flag", dec_nd["reasoning"][0])
 
         # Normal + worsening vibration only -> reasoning accurately cites worsening trend (not generic persistence)
         hist_worsen = {"sensor_trends": {"vibration": {"direction": "Worsening"}}}
-        dec_w = build_maintenance_decision(normal_analysis, history=hist_worsen)
+        dec_w = build_maintenance_decision_legacy_compat(normal_analysis, history=hist_worsen)
         self.assertEqual(dec_w["urgency"], URGENCY_PRIORITY_INSPECTION)
         self.assertIn("worsening sensor trend(s)", dec_w["reasoning"][0])
         self.assertNotIn("recovered historical persistence", dec_w["reasoning"][0])
@@ -525,7 +526,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
             },
             "is_analysis_trusted": True,
         }
-        dec_aux = build_maintenance_decision(aux_analysis)
+        dec_aux = build_maintenance_decision_legacy_compat(aux_analysis)
         self.assertEqual(dec_aux["urgency"], URGENCY_PRIORITY_INSPECTION)
         self.assertEqual(dec_aux["inspection_checklist"][0]["category"], "Technician Safety Reminder")
         self.assertTrue(any("bearing_acoustic" in item["check"] for item in dec_aux["inspection_checklist"]))
@@ -563,7 +564,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
         # 1, 2 & 6. Normal status with all 3 sensors Normal but reading_count 0 or 1 -> Verify Telemetry First
         for count in (0, 1):
             hist = {"motor_id": "M_RC", "reading_count": count, "total_anomalies": 0}
-            dec = build_maintenance_decision(normal_analysis, history=hist, persistence=clean_pers)
+            dec = build_maintenance_decision_legacy_compat(normal_analysis, history=hist, persistence=clean_pers)
             self.assertEqual(dec["urgency"], URGENCY_VERIFY_TELEMETRY)
             self.assertEqual(dec["detected_pattern"], "insufficient_reading_count")
             ev_text = "\n".join(dec["evidence"])
@@ -584,12 +585,12 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
         # 3. Reading count of two or more -> preserves Routine Monitoring for clean Normal motor
         for count in (2, 10):
             hist = {"motor_id": "M_RC", "reading_count": count, "total_anomalies": 0}
-            dec = build_maintenance_decision(normal_analysis, history=hist, persistence=clean_pers)
+            dec = build_maintenance_decision_legacy_compat(normal_analysis, history=hist, persistence=clean_pers)
             self.assertEqual(dec["urgency"], URGENCY_ROUTINE_MONITORING)
             self.assertIn(f"Historical reading count: {count}", "\n".join(dec["evidence"]))
 
         # 4. Missing reading count -> unavailable (not invented), Normal cannot grant Routine Monitoring
-        dec_missing = build_maintenance_decision(
+        dec_missing = build_maintenance_decision_legacy_compat(
             normal_analysis,
             history={"motor_id": "M_RC", "total_anomalies": 0},
             persistence=clean_pers,
@@ -602,7 +603,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
 
         # 5. Malformed, negative, bool, NaN, and infinite reading counts -> unavailable (no crash, no 0)
         for bad_count in ("bad_count", -3, True, 1.5, float("nan"), float("inf"), -float("inf")):
-            dec_bad = build_maintenance_decision(
+            dec_bad = build_maintenance_decision_legacy_compat(
                 normal_analysis,
                 history={"motor_id": "M_RC", "reading_count": bad_count, "total_anomalies": 0},
                 persistence=clean_pers,
@@ -653,7 +654,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
                 }
             },
         }
-        dec4 = build_maintenance_decision(warn_temp, history=hist4, persistence=pers4)
+        dec4 = build_maintenance_decision_legacy_compat(warn_temp, history=hist4, persistence=pers4)
         self.assertEqual(dec4["urgency"], URGENCY_URGENT_REVIEW)
         ev4 = "\n".join(dec4["evidence"])
         rs4 = "\n".join(dec4["reasoning"])
@@ -682,7 +683,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
                 }
             },
         }
-        dec4_short = build_maintenance_decision(warn_temp, history=hist4, persistence=pers4_short)
+        dec4_short = build_maintenance_decision_legacy_compat(warn_temp, history=hist4, persistence=pers4_short)
         self.assertEqual(dec4_short["urgency"], URGENCY_PRIORITY_INSPECTION)
         rs4_short = "\n".join(dec4_short["reasoning"])
         self.assertIn(">=4 consecutive", rs4_short)
@@ -715,7 +716,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
                 }
             },
         }
-        dec4_rec = build_maintenance_decision(normal_motor, history=hist4, persistence=pers4_rec)
+        dec4_rec = build_maintenance_decision_legacy_compat(normal_motor, history=hist4, persistence=pers4_rec)
         self.assertEqual(dec4_rec["urgency"], URGENCY_PRIORITY_INSPECTION)
         self.assertIn("4 consecutive", "\n".join(dec4_rec["reasoning"]))
         self.assertNotIn("3 consecutive", "\n".join(dec4_rec["reasoning"]))
@@ -765,7 +766,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
                 }
             },
         }
-        dec_active = build_maintenance_decision(normal_motor, history=hist, persistence=pers_active)
+        dec_active = build_maintenance_decision_legacy_compat(normal_motor, history=hist, persistence=pers_active)
         self.assertEqual(dec_active["urgency"], URGENCY_PRIORITY_INSPECTION)
         self.assertEqual(dec_active["detected_pattern"], "flagged_historical_persistence")
         self.assertFalse(any("reset/recovered" in c for c in dec_active["conflicting_evidence"]))
@@ -793,7 +794,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
                     }
                 },
             }
-            dec_rec = build_maintenance_decision(normal_motor, history=hist, persistence=pers_rec)
+            dec_rec = build_maintenance_decision_legacy_compat(normal_motor, history=hist, persistence=pers_rec)
             self.assertEqual(dec_rec["urgency"], URGENCY_PRIORITY_INSPECTION)
             self.assertEqual(dec_rec["detected_pattern"], "recovered_historical_persistence")
             self.assertTrue(any("reset/recovered" in c for c in dec_rec["conflicting_evidence"]))
@@ -817,7 +818,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
                 "persistent_sensors": ["vibration"],
                 "sensor_persistence": {"vibration": sp_bad},
             }
-            dec_bad = build_maintenance_decision(normal_motor, history=hist, persistence=pers_bad)
+            dec_bad = build_maintenance_decision_legacy_compat(normal_motor, history=hist, persistence=pers_bad)
             self.assertNotEqual(dec_bad["detected_pattern"], "recovered_historical_persistence")
             self.assertFalse(any("reset/recovered" in c for c in dec_bad["conflicting_evidence"]))
             self.assertFalse(
@@ -838,7 +839,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
         clean_pers = {"has_persistent_warning": False, "overall_persistence_status": "No Persistent Warning", "persistent_sensors": []}
 
         # Lowercase & whitespace recognized categories
-        dec_good = build_maintenance_decision(
+        dec_good = build_maintenance_decision_legacy_compat(
             normal_motor,
             history=valid_hist,
             persistence=clean_pers,
@@ -848,7 +849,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
         self.assertTrue(dec_good["is_analysis_trusted"])
         self.assertEqual(dec_good["urgency"], URGENCY_ROUTINE_MONITORING)
 
-        dec_fair = build_maintenance_decision(
+        dec_fair = build_maintenance_decision_legacy_compat(
             normal_motor,
             history=valid_hist,
             persistence=clean_pers,
@@ -926,7 +927,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
         hist_w = {"motor_id": "M_PERS_STATUS", "reading_count": 10, "total_anomalies": 3}
 
         # 1. Status-only "Persistent Warning" (including whitespace/case) must not be ignored
-        dec_status_only = build_maintenance_decision(
+        dec_status_only = build_maintenance_decision_legacy_compat(
             warn_motor,
             history=hist_w,
             persistence={"overall_persistence_status": "  persistent warning  "},
@@ -950,7 +951,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
             "quality_category": "Good",
         }
         hist_n = {"motor_id": "M_PERS_NORM", "reading_count": 10, "total_anomalies": 0}
-        dec_norm_status_only = build_maintenance_decision(
+        dec_norm_status_only = build_maintenance_decision_legacy_compat(
             normal_motor,
             history=hist_n,
             persistence={"overall_persistence_status": "Persistent Warning"},
@@ -961,7 +962,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
         self.assertEqual(dec_norm_status_only["detected_pattern"], "flagged_historical_persistence")
 
         # 2. Consistent "No Persistent Warning" preserved cleanly
-        dec_no_pers = build_maintenance_decision(
+        dec_no_pers = build_maintenance_decision_legacy_compat(
             normal_motor,
             history=hist_n,
             persistence={
@@ -980,7 +981,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
             {"has_persistent_warning": True, "overall_persistence_status": "No Persistent Warning"},
             {"has_persistent_warning": False, "persistent_sensors": ["vibration"]},
         ):
-            dec_contra = build_maintenance_decision(warn_motor, history=hist_w, persistence=bad_pers)
+            dec_contra = build_maintenance_decision_legacy_compat(warn_motor, history=hist_w, persistence=bad_pers)
             self.assertEqual(dec_contra["persistence_status"], "Persistent Warning")
             self.assertEqual(dec_contra["urgency"], URGENCY_URGENT_REVIEW)
             self.assertTrue(
@@ -988,7 +989,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
             )
 
         # 4. Malformed overall_persistence_status on Normal motor -> exposed & blocks Routine Monitoring
-        dec_mal_pers = build_maintenance_decision(
+        dec_mal_pers = build_maintenance_decision_legacy_compat(
             normal_motor,
             history=hist_n,
             persistence={"overall_persistence_status": "BogusStatus"},
@@ -1014,7 +1015,7 @@ class TestMaintenanceDecisionEngine(unittest.TestCase):
             "quality_category": "Good",
         }
         hist = {"motor_id": "M_TEMP_PERS_NODETAIL", "reading_count": 10, "total_anomalies": 3}
-        dec = build_maintenance_decision(
+        dec = build_maintenance_decision_legacy_compat(
             warn_temp,
             history=hist,
             persistence={"overall_persistence_status": "Persistent Warning"},

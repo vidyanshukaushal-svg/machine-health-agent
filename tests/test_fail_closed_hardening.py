@@ -19,6 +19,7 @@ from src.maintenance_decision import (
     URGENCY_URGENT_REVIEW,
     URGENCY_VERIFY_TELEMETRY,
     build_maintenance_decision,
+    build_maintenance_decision_legacy_compat,
 )
 from src.report_generator import _format_safe_decision_error, generate_motor_report_pdf
 
@@ -67,7 +68,7 @@ def _valid_trusted_decision(motor_id="Motor_Valid"):
         "overall_persistence_status": "No Persistent Warning",
         "persistent_sensors": [],
     }
-    decision = build_maintenance_decision(analysis, history=history, persistence=persistence)
+    decision = build_maintenance_decision_legacy_compat(analysis, history=history, persistence=persistence)
     return analysis, decision
 
 
@@ -163,9 +164,9 @@ class TestFailClosedQualityMetadataF01(unittest.TestCase):
         self.assertIsNone(dec["data_quality_category"])
 
     def test_explicit_true_with_valid_supported_metadata_preserves_behaviour(self):
-        # 1. Explicit True + Good metadata -> Routine Monitoring
+        # 1. Explicit True + Good legacy partial metadata (via explicit legacy wrapper) -> Routine Monitoring
         analysis_full = _base_normal_analysis("M_EXP_TRUE_FULL")
-        dec_full = build_maintenance_decision(
+        dec_full = build_maintenance_decision_legacy_compat(
             analysis_full,
             history=_clean_history("M_EXP_TRUE_FULL"),
             persistence=_clean_persistence(),
@@ -176,10 +177,20 @@ class TestFailClosedQualityMetadataF01(unittest.TestCase):
         self.assertEqual(dec_full["data_quality_score"], 95.0)
         self.assertEqual(dec_full["data_quality_category"], "Good")
 
-        # 2. Explicit True alone (partial metadata used by existing valid callers)
+        # Production build_maintenance_decision() rejects partial metadata lacking recovery
+        dec_prod_full = build_maintenance_decision(
+            analysis_full,
+            history=_clean_history("M_EXP_TRUE_FULL"),
+            persistence=_clean_persistence(),
+            data_quality={"quality_score": 95.0, "quality_category": "Good", "is_analysis_trusted": True},
+        )
+        self.assertFalse(dec_prod_full["is_analysis_trusted"])
+        self.assertEqual(dec_prod_full["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+        # 2. Explicit True alone (partial metadata via explicit legacy wrapper)
         analysis_partial = _base_normal_analysis("M_EXP_TRUE_ONLY")
         analysis_partial["is_analysis_trusted"] = True
-        dec_partial = build_maintenance_decision(
+        dec_partial = build_maintenance_decision_legacy_compat(
             analysis_partial,
             history=_clean_history("M_EXP_TRUE_ONLY"),
             persistence=_clean_persistence(),
@@ -217,16 +228,23 @@ class TestFailClosedQualityMetadataF01(unittest.TestCase):
         hist = _clean_history("M_PARTIAL")
         pers = _clean_persistence()
 
-        # Score-only >= 85 -> Good / Trusted / Routine Monitoring
-        dec_good_score = build_maintenance_decision(
+        # Score-only >= 85 -> Good / Trusted / Routine Monitoring (legacy wrapper)
+        dec_good_score = build_maintenance_decision_legacy_compat(
             analysis, history=hist, persistence=pers, data_quality={"quality_score": 91.0}
         )
         self.assertTrue(dec_good_score["is_analysis_trusted"])
         self.assertEqual(dec_good_score["data_quality_category"], "Good")
         self.assertEqual(dec_good_score["urgency"], URGENCY_ROUTINE_MONITORING)
 
-        # Score-only 60..84 -> Fair / Trusted / Elevated Watchlist
-        dec_fair_score = build_maintenance_decision(
+        # Production entry point rejects score-only partial mock without recovery
+        dec_prod_partial = build_maintenance_decision(
+            analysis, history=hist, persistence=pers, data_quality={"quality_score": 91.0}
+        )
+        self.assertFalse(dec_prod_partial["is_analysis_trusted"])
+        self.assertEqual(dec_prod_partial["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+        # Score-only 60..84 -> Fair / Trusted / Elevated Watchlist (legacy wrapper)
+        dec_fair_score = build_maintenance_decision_legacy_compat(
             analysis, history=hist, persistence=pers, data_quality={"quality_score": 74.0}
         )
         self.assertTrue(dec_fair_score["is_analysis_trusted"])
@@ -241,8 +259,8 @@ class TestFailClosedQualityMetadataF01(unittest.TestCase):
         self.assertEqual(dec_low_score["data_quality_category"], "Poor")
         self.assertEqual(dec_low_score["urgency"], URGENCY_VERIFY_TELEMETRY)
 
-        # Category-only Good -> Trusted / Routine Monitoring (no fabricated score)
-        dec_cat_good = build_maintenance_decision(
+        # Category-only Good -> Trusted / Routine Monitoring (legacy wrapper)
+        dec_cat_good = build_maintenance_decision_legacy_compat(
             analysis, history=hist, persistence=pers, data_quality={"quality_category": "Good"}
         )
         self.assertTrue(dec_cat_good["is_analysis_trusted"])
@@ -250,8 +268,8 @@ class TestFailClosedQualityMetadataF01(unittest.TestCase):
         self.assertEqual(dec_cat_good["data_quality_category"], "Good")
         self.assertEqual(dec_cat_good["urgency"], URGENCY_ROUTINE_MONITORING)
 
-        # Category-only Fair -> Trusted / Elevated Watchlist
-        dec_cat_fair = build_maintenance_decision(
+        # Category-only Fair -> Trusted / Elevated Watchlist (legacy wrapper)
+        dec_cat_fair = build_maintenance_decision_legacy_compat(
             analysis, history=hist, persistence=pers, data_quality={"quality_category": "Fair"}
         )
         self.assertTrue(dec_cat_fair["is_analysis_trusted"])

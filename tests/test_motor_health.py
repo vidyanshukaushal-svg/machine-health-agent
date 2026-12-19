@@ -309,13 +309,13 @@ class TestReportGenerator(unittest.TestCase):
             self.assertIn(b"simulated demonstration data", pdf_bytes)
 
     def test_pdf_includes_gemini_explanation_when_available(self):
-        from src.maintenance_decision import build_maintenance_decision
+        from src.maintenance_decision import build_maintenance_decision_legacy_compat
 
         analysis = self._make_sample_analysis("Motor_02", "Critical")
         analysis["is_analysis_trusted"] = True
         analysis["quality_score"] = 95.0
         analysis["quality_category"] = "Good"
-        decision = build_maintenance_decision(
+        decision = build_maintenance_decision_legacy_compat(
             analysis,
             history={"motor_id": "Motor_02", "reading_count": 5},
         )

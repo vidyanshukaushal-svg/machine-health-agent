@@ -323,7 +323,7 @@ class TestFiveTierDecisionConsistency(unittest.TestCase):
             ("M_WATCH", out_watchlist, URGENCY_ELEVATED_WATCHLIST, 4, True),
             ("M_PRIORITY", out_priority, URGENCY_PRIORITY_INSPECTION, 3, True),
             ("M_URGENT", out_urgent, URGENCY_URGENT_REVIEW, 2, True),
-            ("M_VERIFY", out_verify, URGENCY_VERIFY_TELEMETRY, 1, True),
+            ("M_VERIFY", out_verify, URGENCY_VERIFY_TELEMETRY, 1, False),
         ]
 
         for motor_id, out, exp_urg, exp_lvl, exp_trusted in expected_tiers:
@@ -1158,6 +1158,115 @@ class TestPhase4F2ReviewHardening(unittest.TestCase):
                 ok, err = validate_decision_payload(valid_dec, fair_min_threshold=bad_thresh)
                 self.assertFalse(ok)
                 self.assertIn("fair_min_threshold", err)
+
+
+class TestPhase4F4RecoveryMetadataAndCrossLayerParity(unittest.TestCase):
+    """F-15, F-16, F-17, F-18: Canonical recovery validation & cross-layer parity."""
+
+    @staticmethod
+    def _valid_recovery():
+        return {
+            "required_clean_streak": 12,
+            "consecutive_clean_observations": 12,
+            "max_clean_streak_observed": 12,
+            "recovery_achieved": True,
+            "latest_observation_valid": True,
+            "current_freshness_valid": True,
+            "historical_penalties_released": True,
+            "last_reset_reason": "timestamp_gap",
+            "recovery_required_for_trust": True,
+            "recovery_required_for_penalty_release": True,
+            "provisional_trailing_flatline_active": False,
+        }
+
+    def test_f16_validate_recovery_metadata_fail_closed_cases(self):
+        from src.maintenance_decision import (
+            URGENCY_VERIFY_TELEMETRY,
+            build_maintenance_decision,
+            validate_recovery_metadata,
+        )
+
+        valid_rec = self._valid_recovery()
+        self.assertEqual(validate_recovery_metadata(valid_rec), (True, None))
+
+        bad_cases = [
+            ("missing_dict", None),
+            ("non_dict", ["not", "a", "dict"]),
+            ("missing_field", {k: v for k, v in valid_rec.items() if k != "latest_observation_valid"}),
+            ("bool_as_str", {**valid_rec, "recovery_achieved": "True"}),
+            ("negative_consec", {**valid_rec, "consecutive_clean_observations": -1, "recovery_achieved": False, "historical_penalties_released": False}),
+            ("zero_required", {**valid_rec, "required_clean_streak": 0}),
+            ("consec_gt_max", {**valid_rec, "consecutive_clean_observations": 13, "max_clean_streak_observed": 12}),
+            ("achieved_lt_req", {**valid_rec, "consecutive_clean_observations": 11}),
+            ("achieved_latest_invalid", {**valid_rec, "latest_observation_valid": False}),
+            ("released_without_achieved", {**valid_rec, "recovery_achieved": False, "historical_penalties_released": True}),
+            ("invalid_reset_reason", {**valid_rec, "last_reset_reason": "unknown_reason"}),
+            ("provisional_while_achieved", {**valid_rec, "provisional_trailing_flatline_active": True}),
+            ("released_without_eligible", {**valid_rec, "recovery_required_for_penalty_release": False, "historical_penalties_released": True}),
+        ]
+
+        base_analysis = {
+            "motor_id": "M_F16",
+            "overall_status": "Normal",
+            "reading_count": 20,
+            "sensor_results": {"temperature": "Normal Behaviour", "vibration": "Normal Behaviour", "rpm": "Normal Behaviour"},
+        }
+        for label, bad_rec in bad_cases:
+            with self.subTest(case=label):
+                ok, _ = validate_recovery_metadata(bad_rec)
+                self.assertFalse(ok)
+                dec = build_maintenance_decision(
+                    base_analysis,
+                    history={"motor_id": "M_F16", "reading_count": 20, "total_anomalies": 0},
+                    persistence={"overall_persistence_status": "No Persistent Warning", "sensor_persistence": {}},
+                    data_quality={
+                        "quality_score": 95.0,
+                        "quality_category": "Good",
+                        "is_analysis_trusted": True,
+                        "issue_counts": {"implausible_readings": 1, "freshness_stale": 0},
+                        "recovery": bad_rec,
+                    },
+                )
+                self.assertFalse(dec["is_analysis_trusted"])
+                self.assertEqual(dec["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+    def test_f17_full_quality_report_missing_recovery_fails_closed_vs_legacy_wrapper(self):
+        from src.maintenance_decision import (
+            URGENCY_ROUTINE_MONITORING,
+            URGENCY_VERIFY_TELEMETRY,
+            build_maintenance_decision,
+            build_maintenance_decision_legacy_compat,
+        )
+
+        analysis = {
+            "motor_id": "M_F17",
+            "overall_status": "Normal",
+            "reading_count": 20,
+            "sensor_results": {"temperature": "Normal Behaviour", "vibration": "Normal Behaviour", "rpm": "Normal Behaviour"},
+        }
+        hist = {"motor_id": "M_F17", "reading_count": 20, "total_anomalies": 0}
+        pers = {"overall_persistence_status": "No Persistent Warning", "sensor_persistence": {}}
+        full_dq_missing_rec = {
+            "quality_score": 95.0,
+            "quality_category": "Good",
+            "is_analysis_trusted": True,
+            "issue_counts": {"implausible_readings": 0, "freshness_stale": 0},
+        }
+
+        dec_prod = build_maintenance_decision(analysis, history=hist, persistence=pers, data_quality=full_dq_missing_rec)
+        self.assertFalse(dec_prod["is_analysis_trusted"])
+        self.assertEqual(dec_prod["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+        partial_dq = {"quality_score": 95.0, "quality_category": "Good", "is_analysis_trusted": True}
+        dec_prod_partial = build_maintenance_decision(analysis, history=hist, persistence=pers, data_quality=partial_dq)
+        self.assertFalse(dec_prod_partial["is_analysis_trusted"])
+        self.assertEqual(dec_prod_partial["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+        dec_legacy = build_maintenance_decision_legacy_compat(
+            analysis, history=hist, persistence=pers, data_quality=partial_dq
+        )
+        self.assertTrue(dec_legacy["is_analysis_trusted"])
+        self.assertEqual(dec_legacy["urgency"], URGENCY_ROUTINE_MONITORING)
 
 
 if __name__ == "__main__":

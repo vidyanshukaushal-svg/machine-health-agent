@@ -659,10 +659,10 @@ class TestIntermittentSignalsAndRecoveryNoisyTelemetry(unittest.TestCase):
         self.assertTrue(out_ok["quality"]["is_analysis_trusted"])
         self.assertEqual(out_ok["decision"]["urgency"], URGENCY_ROUTINE_MONITORING)
 
-    @unittest.expectedFailure
     def test_recovery_from_gap_implausible_and_flatline_should_regain_trust_after_many_valid_rows(self):
-        # Known defect #6: count-based deductions (2 implausible=-30, 2 gaps=-10, 1 flatline=-8 -> -48)
-        # never dilute even after appending 60 consecutive clean readings (locked at 52.0 Poor).
+        # Phase 4F.4: 6 corrupted head rows (2 implausible=-30, 2 gaps=-10, 1 flatline=-8)
+        # followed by 60 clean rows yields >=12 consecutive clean observations (61 total from row 5),
+        # releasing effective historical penalties while preserving raw issue_counts.
         head_ts = [
             "2026-11-30 08:00:00",
             "2026-11-30 08:10:00",
@@ -689,7 +689,14 @@ class TestIntermittentSignalsAndRecoveryNoisyTelemetry(unittest.TestCase):
             timestamps=head_ts + tail_ts,
         )
         out = _run_full_pipeline(df, "M_STUCK_COUNT")
-        # Desired property: >90% clean recent telemetry should regain trust & clear outage urgency
+        # Historical issue counts remain preserved while effective penalties & trust recover
+        self.assertEqual(out["quality"]["issue_counts"]["implausible_readings"], 2)
+        self.assertEqual(out["quality"]["issue_counts"]["suspected_flatlines"], 1)
+        self.assertEqual(out["quality"]["issue_counts"]["timestamp_gaps"], 2)
+        self.assertTrue(out["quality"]["recovery"]["recovery_achieved"])
+        self.assertTrue(out["quality"]["recovery"]["historical_penalties_released"])
+        self.assertEqual(out["quality"]["recovery"]["consecutive_clean_observations"], 61)
+        self.assertEqual(out["quality"]["quality_score"], 100.0)
         self.assertTrue(out["quality"]["is_analysis_trusted"])
         self.assertEqual(out["decision"]["urgency"], URGENCY_ROUTINE_MONITORING)
 
@@ -1006,7 +1013,12 @@ class TestPhase4F3SpikeAndBurstHardening(unittest.TestCase):
         self.assertEqual(out_active["decision"]["urgency"], URGENCY_PRIORITY_INSPECTION)
 
         # Scenario 4: Sustained escalation [60, 60.1, 145, 148, 150]
-        df_sust = _make_noisy_df("M_SUST", [60.0, 60.1, 145.0, 148.0, 150.0], [2.0] * 5, [1450] * 5)
+        df_sust = _make_noisy_df(
+            "M_SUST",
+            [60.0, 60.1, 145.0, 148.0, 150.0],
+            [2.0, 2.04, 1.98, 2.03, 2.01],
+            [1450, 1452, 1449, 1451, 1450],
+        )
         out_sust = _run_full_pipeline(df_sust, "M_SUST")
         self.assertEqual(out_sust["quality"]["issue_counts"]["sudden_spikes"], 0)
         self.assertEqual(out_sust["analysis"]["overall_status"], "Warning")
@@ -1014,7 +1026,12 @@ class TestPhase4F3SpikeAndBurstHardening(unittest.TestCase):
         self.assertEqual(out_sust["decision"]["urgency"], URGENCY_URGENT_REVIEW)
 
         # Scenario 5: Step change [60, 60.1, 145, 148, 150, 149]
-        df_step = _make_noisy_df("M_STEP", [60.0, 60.1, 145.0, 148.0, 150.0, 149.0], [2.0] * 6, [1450] * 6)
+        df_step = _make_noisy_df(
+            "M_STEP",
+            [60.0, 60.1, 145.0, 148.0, 150.0, 149.0],
+            [2.0, 2.04, 1.98, 2.03, 2.01, 1.99],
+            [1450, 1452, 1449, 1451, 1450, 1452],
+        )
         out_step = _run_full_pipeline(df_step, "M_STEP")
         self.assertEqual(out_step["quality"]["issue_counts"]["sudden_spikes"], 0)
         self.assertEqual(out_step["analysis"]["overall_status"], "Warning")
@@ -1039,7 +1056,12 @@ class TestPhase4F3SpikeAndBurstHardening(unittest.TestCase):
         self.assertEqual(out_post["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
 
         # Scenario 8: Invalid observation inside potential burst [60, 145, "ERR", 148, 60.1]
-        df_mid = _make_noisy_df("M_MID_ERR", [60.0, 145.0, "ERR", 148.0, 60.1], [2.0] * 5, [1450] * 5)
+        df_mid = _make_noisy_df(
+            "M_MID_ERR",
+            [60.0, 145.0, "ERR", 148.0, 60.1],
+            [2.0, 2.04, 1.98, 2.03, 2.01],
+            [1450, 1452, 1449, 1451, 1450],
+        )
         out_mid = _run_full_pipeline(df_mid, "M_MID_ERR")
         self.assertEqual(out_mid["quality"]["issue_counts"]["sudden_spikes"], 0)
         self.assertEqual(out_mid["analysis"]["overall_status"], "Warning")
@@ -1107,7 +1129,7 @@ class TestPhase4F3SpikeAndBurstHardening(unittest.TestCase):
             "M_MULTI",
             [60.0, 185.0, 60.0, 60.1, 60.0],
             [2.0, 2.0, 4.5, 4.8, 5.2],
-            [1450] * 5,
+            [1450, 1452, 1449, 1451, 1450],
         )
         out_multi = _run_full_pipeline(df_multi, "M_MULTI")
         self.assertEqual(out_multi["analysis"]["sensor_results"]["temperature"], "Normal Behaviour")
@@ -1132,6 +1154,190 @@ class TestPhase4F3SpikeAndBurstHardening(unittest.TestCase):
         self.assertFalse(out_no_ts["quality"]["timestamp_integrity"]["integrity_passed"])
         self.assertFalse(out_no_ts["quality"]["is_analysis_trusted"])
         self.assertEqual(out_no_ts["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+
+class TestPhase4F4RecoveryAndTrustHardening(unittest.TestCase):
+    """Comprehensive Phase 4F.4 regression matrix for 12-obs recovery, F-13/F-14, and F-18/F-19."""
+
+    @staticmethod
+    def _clean_tail(n, start="2026-11-30 09:00:00"):
+        ts = _make_timestamps(n, start=start, interval_minutes=10)
+        t = [60.0 + 0.1 * (i % 4) for i in range(n)]
+        v = [2.0 + 0.05 * (i % 3) for i in range(n)]
+        r = [1450 + (i % 5) for i in range(n)]
+        return ts, t, v, r
+
+    def test_recovery_threshold_boundary_11_vs_12_vs_13_clean_rows(self):
+        # 1 implausible head row + 11 clean rows -> still Untrusted
+        ts11, t11, v11, r11 = self._clean_tail(11, start="2026-11-30 08:10:00")
+        df11 = _make_noisy_df(
+            "M_REC_11",
+            [60.0] + t11,
+            [-5.0] + v11,
+            [1450] + r11,
+            timestamps=["2026-11-30 08:00:00"] + ts11,
+        )
+        out11 = _run_full_pipeline(df11, "M_REC_11")
+        self.assertEqual(out11["quality"]["recovery"]["consecutive_clean_observations"], 11)
+        self.assertFalse(out11["quality"]["recovery"]["recovery_achieved"])
+        self.assertFalse(out11["quality"]["recovery"]["historical_penalties_released"])
+        self.assertFalse(out11["quality"]["is_analysis_trusted"])
+        self.assertEqual(out11["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+        # 1 implausible head row + 12 clean rows -> recovery achieved, penalties released
+        ts12, t12, v12, r12 = self._clean_tail(12, start="2026-11-30 08:10:00")
+        df12 = _make_noisy_df(
+            "M_REC_12",
+            [60.0] + t12,
+            [-5.0] + v12,
+            [1450] + r12,
+            timestamps=["2026-11-30 08:00:00"] + ts12,
+        )
+        out12 = _run_full_pipeline(df12, "M_REC_12")
+        self.assertEqual(out12["quality"]["recovery"]["consecutive_clean_observations"], 12)
+        self.assertTrue(out12["quality"]["recovery"]["recovery_achieved"])
+        self.assertTrue(out12["quality"]["recovery"]["historical_penalties_released"])
+        self.assertEqual(out12["quality"]["recovery"]["last_reset_reason"], "missing_invalid_or_implausible_sensor")
+        self.assertEqual(out12["quality"]["issue_counts"]["implausible_readings"], 1)
+        self.assertEqual(out12["quality"]["quality_score"], 100.0)
+        self.assertEqual(out12["history"]["sensor_trends"]["vibration"]["direction"], "Stable")
+        self.assertTrue(out12["quality"]["is_analysis_trusted"])
+        self.assertEqual(out12["decision"]["urgency"], URGENCY_ROUTINE_MONITORING)
+
+        # 13 clean rows -> remains stable
+        ts13, t13, v13, r13 = self._clean_tail(13, start="2026-11-30 08:10:00")
+        df13 = _make_noisy_df(
+            "M_REC_13",
+            [60.0] + t13,
+            [-5.0] + v13,
+            [1450] + r13,
+            timestamps=["2026-11-30 08:00:00"] + ts13,
+        )
+        out13 = _run_full_pipeline(df13, "M_REC_13")
+        self.assertEqual(out13["quality"]["recovery"]["consecutive_clean_observations"], 13)
+        self.assertTrue(out13["quality"]["recovery"]["recovery_achieved"])
+        self.assertTrue(out13["quality"]["is_analysis_trusted"])
+
+    def test_gap_resets_streak_and_latest_invalidity_blocks_trust_after_recovery(self):
+        # 1 implausible + 11 clean + 50-min gap + 5 clean -> gap resets streak to 0 at post-gap row
+        ts_a, t_a, v_a, r_a = self._clean_tail(11, start="2026-11-30 08:10:00")
+        ts_b, t_b, v_b, r_b = self._clean_tail(5, start="2026-11-30 10:40:00")  # 09:50 -> 10:40 = 50 min gap
+        df_gap = _make_noisy_df(
+            "M_GAP_RST",
+            [60.0] + t_a + t_b,
+            [-5.0] + v_a + v_b,
+            [1450] + r_a + r_b,
+            timestamps=["2026-11-30 08:00:00"] + ts_a + ts_b,
+        )
+        out_gap = _run_full_pipeline(df_gap, "M_GAP_RST")
+        self.assertEqual(out_gap["quality"]["recovery"]["consecutive_clean_observations"], 4)
+        self.assertEqual(out_gap["quality"]["recovery"]["max_clean_streak_observed"], 11)
+        self.assertEqual(out_gap["quality"]["recovery"]["last_reset_reason"], "timestamp_gap")
+        self.assertFalse(out_gap["quality"]["recovery"]["recovery_achieved"])
+        self.assertFalse(out_gap["quality"]["is_analysis_trusted"])
+
+        # 12 clean rows followed by invalid latest reading -> Verify Telemetry First
+        ts13, t13, v13, r13 = self._clean_tail(13, start="2026-11-30 08:00:00")
+        t13[-1] = "ERR"
+        df_bad_last = _make_noisy_df("M_BAD_LAST", t13, v13, r13, timestamps=ts13)
+        out_bad = _run_full_pipeline(df_bad_last, "M_BAD_LAST")
+        self.assertFalse(out_bad["quality"]["recovery"]["latest_observation_valid"])
+        self.assertFalse(out_bad["quality"]["is_analysis_trusted"])
+        self.assertEqual(out_bad["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+    def test_latest_row_confirmed_flatline_and_gap_block_trust_and_provisional_heuristics(self):
+        # Confirmed 5-row flatline ending on latest row blocks trust via latest_observation_valid
+        ts15, t15, v15, r15 = self._clean_tail(15, start="2026-11-30 08:00:00")
+        t15[-5:] = [60.0, 60.0, 60.0, 60.0, 60.0]
+        df_flat_last = _make_noisy_df("M_FLAT_LAST", t15, v15, r15, timestamps=ts15)
+        out_flat = _run_full_pipeline(df_flat_last, "M_FLAT_LAST")
+        self.assertEqual(out_flat["quality"]["issue_counts"]["suspected_flatlines"], 1)
+        self.assertFalse(out_flat["quality"]["recovery"]["latest_observation_valid"])
+        self.assertFalse(out_flat["quality"]["recovery"]["provisional_trailing_flatline_active"])
+        self.assertFalse(out_flat["quality"]["is_analysis_trusted"])
+        self.assertEqual(out_flat["decision"]["urgency"], URGENCY_VERIFY_TELEMETRY)
+
+        # Latest-row gap blocks trust even with score 95.0
+        ts_g = _make_timestamps(12, start="2026-11-30 08:00:00", interval_minutes=10) + ["2026-11-30 10:40:00"]
+        _, t_g, v_g, r_g = self._clean_tail(13, start="2026-11-30 08:00:00")
+        df_gap_last = _make_noisy_df("M_GAP_LAST", t_g, v_g, r_g, timestamps=ts_g)
+        out_gap_last = _run_full_pipeline(df_gap_last, "M_GAP_LAST")
+        self.assertFalse(out_gap_last["quality"]["recovery"]["latest_observation_valid"])
+        self.assertFalse(out_gap_last["quality"]["is_analysis_trusted"])
+
+        # Sensor-specific provisional flatlines during recovery:
+        # 2 identical trailing temp (<3) allowed once >=12 clean; 3 identical trailing temp (>=3) blocks recovery
+        ts_p, t_p, v_p, r_p = self._clean_tail(14, start="2026-11-30 08:10:00")
+        t_p[-3:] = [60.2, 60.2, 60.2]
+        df_prov_t = _make_noisy_df(
+            "M_PROV_T",
+            [60.0] + t_p,
+            [-5.0] + v_p,
+            [1450] + r_p,
+            timestamps=["2026-11-30 08:00:00"] + ts_p,
+        )
+        out_prov_t = _run_full_pipeline(df_prov_t, "M_PROV_T")
+        self.assertEqual(out_prov_t["quality"]["issue_counts"]["suspected_flatlines"], 0)
+        self.assertTrue(out_prov_t["quality"]["recovery"]["provisional_trailing_flatline_active"])
+        self.assertFalse(out_prov_t["quality"]["recovery"]["recovery_achieved"])
+        self.assertFalse(out_prov_t["quality"]["is_analysis_trusted"])
+
+        # Subsequent valid variation resolves provisional flatline -> recovery succeeds
+        ts_res = ts_p + ["2026-11-30 10:30:00"]
+        t_res = t_p + [60.4]
+        v_res = v_p + [2.15]
+        r_res = r_p + [1454]
+        df_res = _make_noisy_df(
+            "M_PROV_RES",
+            [60.0] + t_res,
+            [-5.0] + v_res,
+            [1450] + r_res,
+            timestamps=["2026-11-30 08:00:00"] + ts_res,
+        )
+        out_res = _run_full_pipeline(df_res, "M_PROV_RES")
+        self.assertFalse(out_res["quality"]["recovery"]["provisional_trailing_flatline_active"])
+        self.assertTrue(out_res["quality"]["recovery"]["recovery_achieved"])
+        self.assertTrue(out_res["quality"]["is_analysis_trusted"])
+
+        # Legitimate steady RPM (3 identical < 4) during recovery does NOT falsely block recovery
+        ts_r, t_r, v_r, r_r = self._clean_tail(12, start="2026-11-30 08:10:00")
+        r_r[-3:] = [1450, 1450, 1450]
+        df_rpm_ok = _make_noisy_df(
+            "M_RPM_OK",
+            [60.0] + t_r,
+            [-5.0] + v_r,
+            [1451] + r_r,
+            timestamps=["2026-11-30 08:00:00"] + ts_r,
+        )
+        out_rpm_ok = _run_full_pipeline(df_rpm_ok, "M_RPM_OK")
+        self.assertFalse(out_rpm_ok["quality"]["recovery"]["provisional_trailing_flatline_active"])
+        self.assertTrue(out_rpm_ok["quality"]["recovery"]["recovery_achieved"])
+        self.assertTrue(out_rpm_ok["quality"]["is_analysis_trusted"])
+
+    def test_f18_penalty_release_invariant_and_f19_reset_reason_and_persistent_fault(self):
+        # Clean dataset with zero historical issues -> recovery_achieved=True, historical_penalties_released=False, last_reset_reason=None
+        ts12, t12, v12, r12 = self._clean_tail(12, start="2026-11-30 08:00:00")
+        df_clean = _make_noisy_df("M_ALL_CLEAN", t12, v12, r12, timestamps=ts12)
+        out_clean = _run_full_pipeline(df_clean, "M_ALL_CLEAN")
+        self.assertTrue(out_clean["quality"]["recovery"]["recovery_achieved"])
+        self.assertFalse(out_clean["quality"]["recovery"]["recovery_required_for_penalty_release"])
+        self.assertFalse(out_clean["quality"]["recovery"]["historical_penalties_released"])
+        self.assertIsNone(out_clean["quality"]["recovery"]["last_reset_reason"])
+
+        # Persistent in-range fault after recovery -> Urgent Review (never masked)
+        ts16, t16, v16, r16 = self._clean_tail(16, start="2026-11-30 08:10:00")
+        t16[-3:] = [88.0, 91.0, 94.0]
+        df_fault = _make_noisy_df(
+            "M_FAULT_REC",
+            [60.0] + t16,
+            [-5.0] + v16,
+            [1450] + r16,
+            timestamps=["2026-11-30 08:00:00"] + ts16,
+        )
+        out_fault = _run_full_pipeline(df_fault, "M_FAULT_REC")
+        self.assertTrue(out_fault["quality"]["is_analysis_trusted"])
+        self.assertEqual(out_fault["persistence"]["overall_persistence_status"], "Persistent Warning")
+        self.assertEqual(out_fault["decision"]["urgency"], URGENCY_URGENT_REVIEW)
 
 
 if __name__ == "__main__":

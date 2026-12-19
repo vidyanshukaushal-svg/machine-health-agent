@@ -42,6 +42,7 @@ from src.maintenance_decision import (
     URGENCY_URGENT_REVIEW,
     URGENCY_VERIFY_TELEMETRY,
     build_maintenance_decision,
+    build_maintenance_decision_legacy_compat,
 )
 from src.maintenance_priority import assess_motor_priority
 from src.motor_analysis import analyze_motor_with_quality
@@ -382,8 +383,8 @@ class TestMaintenanceDecisionExplainer(unittest.TestCase):
         self.assertEqual(res_exc["urgency"], URGENCY_URGENT_REVIEW)
 
     def test_conflicting_evidence_preservation_across_prompt_and_outputs(self):
-        # Normal status with recovered persistent vibration streak
-        decision = build_maintenance_decision(
+        # Normal status with recovered persistent vibration streak (legacy partial mock)
+        decision = build_maintenance_decision_legacy_compat(
             {
                 "motor_name": "Motor_Conf",
                 "overall_status": "Normal",

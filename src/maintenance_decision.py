@@ -16,7 +16,11 @@ Design guarantees:
 
 import math
 
-from src.data_quality import DEFAULT_QUALITY_CONFIG
+from src.data_quality import (
+    ALLOWED_RECOVERY_RESET_REASONS,
+    DEFAULT_QUALITY_CONFIG,
+    PENALTY_RELEASE_CATEGORIES,
+)
 from src.historical_monitoring import DEFAULT_PERSISTENCE_REQUIRED_COUNT
 
 MIN_REQUIRED_READINGS = 2
@@ -205,7 +209,122 @@ def _resolve_required_persistence_count(pers):
     return DEFAULT_PERSISTENCE_REQUIRED_COUNT
 
 
-def _resolve_quality_metadata(analysis, prio, data_quality):
+_REQUIRED_RECOVERY_FIELDS = (
+    "required_clean_streak",
+    "consecutive_clean_observations",
+    "max_clean_streak_observed",
+    "recovery_achieved",
+    "latest_observation_valid",
+    "current_freshness_valid",
+    "historical_penalties_released",
+    "last_reset_reason",
+    "recovery_required_for_trust",
+    "recovery_required_for_penalty_release",
+    "provisional_trailing_flatline_active",
+)
+
+
+def _is_strict_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate_recovery_metadata(recovery, data_quality=None):
+    """Validate canonical 11-field recovery metadata and its consistency with quality evidence.
+
+    Returns (is_valid: bool, error_reason: str | None) without mutating inputs.
+    """
+    if not isinstance(recovery, dict):
+        return False, "recovery metadata must be a dictionary"
+
+    missing = [k for k in _REQUIRED_RECOVERY_FIELDS if k not in recovery]
+    if missing:
+        return False, f"recovery metadata missing required field(s): {', '.join(missing)}"
+
+    for bool_key in (
+        "recovery_achieved",
+        "latest_observation_valid",
+        "current_freshness_valid",
+        "historical_penalties_released",
+        "recovery_required_for_trust",
+        "recovery_required_for_penalty_release",
+        "provisional_trailing_flatline_active",
+    ):
+        if not isinstance(recovery.get(bool_key), bool):
+            return False, f"recovery field '{bool_key}' must be a boolean"
+
+    req_streak = recovery.get("required_clean_streak")
+    consec = recovery.get("consecutive_clean_observations")
+    max_streak = recovery.get("max_clean_streak_observed")
+    if not _is_strict_int(req_streak) or req_streak < 1:
+        return False, "recovery field 'required_clean_streak' must be an integer >= 1"
+    if not _is_strict_int(consec) or consec < 0:
+        return False, "recovery field 'consecutive_clean_observations' must be an integer >= 0"
+    if not _is_strict_int(max_streak) or max_streak < 0 or consec > max_streak:
+        return False, "recovery field 'max_clean_streak_observed' must be >= consecutive_clean_observations"
+
+    last_reason = recovery.get("last_reset_reason")
+    if last_reason is not None:
+        if not isinstance(last_reason, str) or last_reason not in ALLOWED_RECOVERY_RESET_REASONS:
+            return False, "recovery field 'last_reset_reason' must be None or a recognized reset reason"
+
+    achieved = recovery["recovery_achieved"]
+    latest_valid = recovery["latest_observation_valid"]
+    fresh_valid = recovery["current_freshness_valid"]
+    penalties_released = recovery["historical_penalties_released"]
+    req_trust = recovery["recovery_required_for_trust"]
+    req_penalty = recovery["recovery_required_for_penalty_release"]
+    provisional_active = recovery["provisional_trailing_flatline_active"]
+
+    if achieved:
+        if consec < req_streak:
+            return False, "recovery_achieved=True contradicts consecutive_clean_observations < required_clean_streak"
+        if not latest_valid:
+            return False, "recovery_achieved=True contradicts latest_observation_valid=False"
+        if not fresh_valid:
+            return False, "recovery_achieved=True contradicts current_freshness_valid=False"
+        if provisional_active:
+            return False, "recovery_achieved=True contradicts provisional_trailing_flatline_active=True"
+
+    if penalties_released and (not achieved or not req_penalty):
+        return False, "historical_penalties_released=True requires recovery_achieved=True and recovery_required_for_penalty_release=True"
+
+    if isinstance(data_quality, dict):
+        issue_counts = data_quality.get("issue_counts")
+        if isinstance(issue_counts, dict):
+            expected_req_penalty = any(
+                isinstance(issue_counts.get(cat, 0), int)
+                and not isinstance(issue_counts.get(cat, 0), bool)
+                and issue_counts.get(cat, 0) > 0
+                for cat in PENALTY_RELEASE_CATEGORIES
+            )
+            if req_penalty != expected_req_penalty:
+                return False, "recovery_required_for_penalty_release contradicts data_quality issue_counts"
+
+            imp_count = issue_counts.get("implausible_readings", 0)
+            if req_trust and (not isinstance(imp_count, int) or isinstance(imp_count, bool) or imp_count <= 0):
+                return False, "recovery_required_for_trust=True contradicts zero implausible_readings"
+
+            stale_count = issue_counts.get("freshness_stale", 0)
+            if isinstance(stale_count, int) and not isinstance(stale_count, bool) and stale_count > 0 and fresh_valid:
+                return False, "current_freshness_valid=True contradicts freshness_stale > 0"
+
+        if data_quality.get("freshness_check_status") == "checked_stale" and fresh_valid:
+            return False, "current_freshness_valid=True contradicts freshness_check_status='checked_stale'"
+
+        ti = data_quality.get("timestamp_integrity")
+        if isinstance(ti, dict) and ti.get("integrity_passed") is False and latest_valid:
+            return False, "latest_observation_valid=True contradicts timestamp_integrity integrity_passed=False"
+
+    return True, None
+
+
+def _is_full_quality_report(dq):
+    return isinstance(dq, dict) and any(
+        k in dq for k in ("issue_counts", "timestamp_integrity", "record_count", "score_breakdown", "findings")
+    )
+
+
+def _resolve_quality_metadata(analysis, prio, data_quality, require_recovery=None):
     """Extract, normalize, and cross-check data-quality trust fields conservatively."""
     dq = _as_dict(data_quality)
     if not dq:
@@ -341,6 +460,26 @@ def _resolve_quality_metadata(analysis, prio, data_quality):
         and (not has_explicit_trust)
     )
 
+    recovery_meta = None
+    recovery_invalid_reason = None
+    should_validate_recovery = (
+        (require_recovery is True)
+        or ("recovery" in dq)
+        or _is_full_quality_report(dq)
+    )
+    if require_recovery is False:
+        should_validate_recovery = False
+    if should_validate_recovery:
+        raw_recovery = dq.get("recovery") if "recovery" in dq else None
+        rec_ok, rec_err = validate_recovery_metadata(raw_recovery, data_quality=dq)
+        if rec_ok:
+            recovery_meta = dict(raw_recovery)
+        else:
+            recovery_invalid_reason = rec_err or "invalid or missing recovery metadata"
+            contradictions.append(
+                f"Recovery metadata validation failed ({recovery_invalid_reason}); enforcing Verify Telemetry First."
+            )
+
     if explicit_trusted is False:
         is_trusted = False
         if not malformed_trust and not invalid_category and not invalid_score and (
@@ -375,6 +514,14 @@ def _resolve_quality_metadata(analysis, prio, data_quality):
     else:
         is_trusted = not (untrusted_category or low_score or invalid_category or invalid_score)
 
+    if recovery_invalid_reason is not None:
+        is_trusted = False
+    elif recovery_meta is not None:
+        if not recovery_meta["latest_observation_valid"] or not recovery_meta["current_freshness_valid"]:
+            is_trusted = False
+        if recovery_meta["recovery_required_for_trust"] and not recovery_meta["recovery_achieved"]:
+            is_trusted = False
+
     return {
         "is_analysis_trusted": is_trusted,
         "quality_score": q_score,
@@ -382,6 +529,7 @@ def _resolve_quality_metadata(analysis, prio, data_quality):
         "explicit_category_missing": (not invalid_category) and q_cat is None and inferred_cat_from_score is not None,
         "quality_metadata_missing": all_quality_absent,
         "trust_summary": str(trust_summary) if isinstance(trust_summary, str) and trust_summary.strip() else None,
+        "recovery": recovery_meta,
         "contradictions": contradictions,
         "malformed_trust": malformed_trust,
     }
@@ -1268,7 +1416,7 @@ def _has_timestamp_integrity_failure(hist, data_quality, analysis):
     return not has_authoritative_pass
 
 
-def build_maintenance_decision(
+def _build_maintenance_decision_impl(
     motor_analysis=None,
     history=None,
     trend_dynamics=None,
@@ -1277,12 +1425,9 @@ def build_maintenance_decision(
     priority_info=None,
     data_quality=None,
     service_records=None,
+    require_recovery=None,
 ):
-    """Build a deterministic, evidence-linked maintenance decision recommendation.
-
-    Consumes already-computed outputs cleanly without re-running raw signal,
-    historical, or persistence pipelines and without calling Gemini.
-    """
+    """Internal implementation for deterministic maintenance decisions."""
     analysis = _as_dict(motor_analysis)
     hist = _as_dict(history)
     dyn = _as_dict(trend_dynamics)
@@ -1295,7 +1440,9 @@ def build_maintenance_decision(
     reading_count, _ = _resolve_reading_count(analysis, hist, dyn, pers, prio)
     sensor_results = _as_dict(analysis.get("sensor_results"))
     missing_expected_sensors = [s for s in KNOWN_SENSORS if s not in sensor_results]
-    quality_meta = _resolve_quality_metadata(analysis, prio, data_quality)
+    quality_meta = _resolve_quality_metadata(
+        analysis, prio, data_quality, require_recovery=require_recovery
+    )
     dup_summary = _as_dict(hist.get("duplicate_summary"))
     if (
         _has_timestamp_integrity_failure(hist, data_quality, analysis)
@@ -1554,7 +1701,7 @@ def build_maintenance_decision(
 
     service_context = _build_default_service_context(service_records=service_records)
 
-    return {
+    result = {
         "motor_id": motor_id,
         "overall_status": overall_status,
         "urgency": urgency,
@@ -1574,6 +1721,65 @@ def build_maintenance_decision(
         "service_context": service_context,
         "disclaimer": DECISION_DISCLAIMER,
     }
+    if quality_meta.get("recovery") is not None:
+        result["recovery"] = quality_meta["recovery"]
+    return result
+
+
+def build_maintenance_decision(
+    motor_analysis=None,
+    history=None,
+    trend_dynamics=None,
+    persistence=None,
+    sensor_metrics=None,
+    priority_info=None,
+    data_quality=None,
+    service_records=None,
+):
+    """Build a deterministic, evidence-linked maintenance decision recommendation.
+
+    Enforces canonical recovery metadata validation on full quality reports and
+    any supplied recovery payload. Never calls Gemini.
+    """
+    return _build_maintenance_decision_impl(
+        motor_analysis=motor_analysis,
+        history=history,
+        trend_dynamics=trend_dynamics,
+        persistence=persistence,
+        sensor_metrics=sensor_metrics,
+        priority_info=priority_info,
+        data_quality=data_quality,
+        service_records=service_records,
+        require_recovery=True,
+    )
+
+
+def build_maintenance_decision_legacy_compat(
+    motor_analysis=None,
+    history=None,
+    trend_dynamics=None,
+    persistence=None,
+    sensor_metrics=None,
+    priority_info=None,
+    data_quality=None,
+    service_records=None,
+):
+    """Explicit legacy/test compatibility wrapper without recovery-contract enforcement.
+
+    Must have zero production callers; retained solely for legacy unit tests that
+    supply partial quality metadata mocks without a recovery dictionary.
+    """
+    return _build_maintenance_decision_impl(
+        motor_analysis=motor_analysis,
+        history=history,
+        trend_dynamics=trend_dynamics,
+        persistence=persistence,
+        sensor_metrics=sensor_metrics,
+        priority_info=priority_info,
+        data_quality=data_quality,
+        service_records=service_records,
+        require_recovery=False,
+    )
 
 
 _CANONICAL_QUALITY_CATEGORIES = frozenset({"Good", "Fair", "Poor", "Insufficient Data"})
@@ -1685,6 +1891,18 @@ def validate_decision_payload(
         or (q_score is not None and q_score < fair_min_val)
     ):
         return False, "contradictory is_analysis_trusted=True with Poor/low quality metadata"
+
+    if "recovery" in decision and decision["recovery"] is not None:
+        rec_ok, rec_err = validate_recovery_metadata(decision["recovery"])
+        if not rec_ok:
+            return False, f"invalid decision recovery metadata: {rec_err}"
+        rec_obj = decision["recovery"]
+        if is_trusted and (
+            not rec_obj["latest_observation_valid"]
+            or not rec_obj["current_freshness_valid"]
+            or (rec_obj["recovery_required_for_trust"] and not rec_obj["recovery_achieved"])
+        ):
+            return False, "contradictory is_analysis_trusted=True with invalid/unrecovered recovery metadata"
 
     for opt_str_key in ("persistence_status", "detected_pattern"):
         if opt_str_key in decision and decision[opt_str_key] is not None:
