@@ -1,5 +1,7 @@
 # Machine Health Intelligence Agent
 
+[![Automated Tests](https://github.com/vidyanshukaushal-svg/machine-health-agent/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/vidyanshukaushal-svg/machine-health-agent/actions/workflows/tests.yml)
+
 An engineering-focused **industrial motor telemetry monitoring, data-quality auditing, and maintenance-support demonstration platform** built with Python, Streamlit, Plotly, ReportLab, and optional Google Gemini synthesis.
 
 It analyzes **simulated** electric motor telemetry (`timestamp`, `motor_id`, `temperature`, `vibration`, `rpm`), evaluates sensor reliability (`0–100` quality score and trust gating) before automated classifications are trusted, ranks maintenance triage priorities deterministically, provides a non-destructive two-step CSV review workflow, and generates on-demand PDF and CSV reports under strict human-in-the-loop oversight.
