@@ -14,7 +14,6 @@ from urllib.parse import urlparse
 
 import paho.mqtt.client as mqtt
 
-from src.asset_registry import get_asset_spec
 from src.connectivity.config import redact_error_message
 
 _ALLOWED_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -30,6 +29,8 @@ def build_simulated_mqtt_payload(
     timestamp: datetime | None = None,
 ) -> dict[str, Any]:
     """Construct a clearly marked simulated telemetry JSON payload for local pilot testing."""
+    from src.asset_registry import get_asset_spec
+
     spec = get_asset_spec(asset_type)
     if sensor_name not in spec.sensor_channels:
         raise ValueError(f"Unknown sensor '{sensor_name}' for asset_type '{spec.asset_type}'.")

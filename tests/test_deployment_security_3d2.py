@@ -92,6 +92,8 @@ def _write_test_cert(
             serialization.NoEncryption(),
         )
     )
+    if os.name != "nt":
+        key_path.chmod(0o600)
     cert_path.write_bytes(cert.public_bytes(serialization.Encoding.PEM))
 
 
