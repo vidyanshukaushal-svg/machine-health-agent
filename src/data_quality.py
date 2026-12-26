@@ -108,6 +108,10 @@ DEFAULT_QUALITY_CONFIG = {
     },
     # Explicit source timezone for naive timestamps (None = preserve all-naive, fail closed on mixed aware/naive)
     "source_timezone": None,
+    # Asset-type schema parameterization (defaults preserve Electric Motor behavior)
+    "asset_type": "motor",
+    "id_column": "motor_id",
+    "sensor_channels": list(NUMERIC_COLUMNS),
 }
 
 
@@ -192,12 +196,34 @@ def load_raw_sensor_data(file_path):
     return df
 
 
-def _classify_cells(work_df, source_timezone=None):
-    """Audit timestamp, motor_id, and numeric sensor cells without mutating work_df.
+def _resolve_sensor_channels(config=None):
+    """Return tuple of monitored sensor channel names from config or motor defaults."""
+    if isinstance(config, dict):
+        raw = config.get("sensor_channels")
+        if isinstance(raw, (list, tuple)) and raw:
+            cleaned = tuple(str(c).strip() for c in raw if isinstance(c, str) and c.strip())
+            if cleaned:
+                return cleaned
+    return tuple(NUMERIC_COLUMNS)
+
+
+def _resolve_id_column(config=None):
+    """Return asset identifier column name from config or default 'motor_id'."""
+    if isinstance(config, dict):
+        raw = config.get("id_column")
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    return "motor_id"
+
+
+def _classify_cells(work_df, source_timezone=None, sensor_channels=None, id_column="motor_id"):
+    """Audit timestamp, asset identifier, and numeric sensor cells without mutating work_df.
 
     Each inspected cell falls into at most one state: valid, missing, or invalid
     (preventing double penalties between missingness and invalid values).
     """
+    channels = tuple(sensor_channels) if sensor_channels else tuple(NUMERIC_COLUMNS)
+    id_col = id_column if isinstance(id_column, str) and id_column.strip() else "motor_id"
     missing_items = []
     invalid_items = []
     parsed_rows = []
@@ -224,7 +250,7 @@ def _classify_cells(work_df, source_timezone=None):
     norm_timestamps = ts_meta["timestamps"]
 
     present_cols = [
-        col for col in ["timestamp", "motor_id"] + NUMERIC_COLUMNS if col in work_df.columns
+        col for col in ["timestamp", id_col] + list(channels) if col in work_df.columns
     ]
     total_cells_checked = len(work_df) * len(present_cols)
 
@@ -261,16 +287,16 @@ def _classify_cells(work_df, source_timezone=None):
                 else:
                     row_record["timestamp"] = ts_val
 
-        if "motor_id" in work_df.columns:
-            raw_mid = row["motor_id"]
+        if id_col in work_df.columns:
+            raw_mid = row[id_col]
             if _is_missing_value(raw_mid):
                 missing_items.append(
-                    {"row_index": orig_idx, "row_position": row_pos, "column": "motor_id", "raw_value": None}
+                    {"row_index": orig_idx, "row_position": row_pos, "column": id_col, "raw_value": None}
                 )
             else:
                 row_record["motor_id"] = str(raw_mid).strip()
 
-        for sensor in NUMERIC_COLUMNS:
+        for sensor in channels:
             if sensor not in work_df.columns:
                 continue
             raw_val = row[sensor]
@@ -306,8 +332,9 @@ def _classify_cells(work_df, source_timezone=None):
     }
 
 
-def _check_duplicates(parsed_rows):
+def _check_duplicates(parsed_rows, sensor_channels=None):
     """Separate exact duplicate records from conflicting duplicate timestamps."""
+    channels = tuple(sensor_channels) if sensor_channels else tuple(NUMERIC_COLUMNS)
     seen_exact = {}
     exact_duplicates = []
     non_exact_by_ts = {}
@@ -323,7 +350,7 @@ def _check_duplicates(parsed_rows):
                     if rec["sensors"].get(sensor) is not None
                     else f"RAW:{rec['raw_sensors'].get(sensor)}",
                 )
-                for sensor in NUMERIC_COLUMNS
+                for sensor in channels
             ),
         )
         if signature in seen_exact:
@@ -374,12 +401,13 @@ def _build_chronological_valid_series(parsed_rows):
     return list(parsed_rows)
 
 
-def _check_plausibility(ordered_rows, config, conflicting_timestamps=None):
+def _check_plausibility(ordered_rows, config, conflicting_timestamps=None, sensor_channels=None):
     """Flag physically implausible numeric values without altering or dropping them."""
+    channels = tuple(sensor_channels) if sensor_channels else _resolve_sensor_channels(config)
     limits = config["plausibility_limits"]
     conflicting_set = set(conflicting_timestamps or ())
     implausible_items = []
-    plausible_series_by_sensor = {sensor: [] for sensor in NUMERIC_COLUMNS}
+    plausible_series_by_sensor = {sensor: [] for sensor in channels}
 
     for ordered_pos, rec in enumerate(ordered_rows):
         ts_str = (
@@ -388,7 +416,7 @@ def _check_plausibility(ordered_rows, config, conflicting_timestamps=None):
             else rec["raw_timestamp"]
         )
         is_conflicting_ts = bool(ts_str is not None and ts_str in conflicting_set)
-        for sensor in NUMERIC_COLUMNS:
+        for sensor in channels:
             val = rec["sensors"].get(sensor)
             if val is None:
                 continue
@@ -802,11 +830,13 @@ def _evaluate_global_recovery(
         }
 
     limits = active_config["plausibility_limits"]
+    channels = _resolve_sensor_channels(active_config)
+    id_col = _resolve_id_column(active_config)
     expected_interval = float(active_config["expected_sampling_interval_seconds"])
     max_gap = expected_interval * float(active_config["max_timestamp_gap_multiplier"])
     gap_enabled = bool(active_config["enable_gap_check"]) and expected_interval > 0
-    has_all_channels = all(col in work_columns for col in NUMERIC_COLUMNS)
-    has_motor_id_col = "motor_id" in work_columns
+    has_all_channels = all(col in work_columns for col in channels)
+    has_motor_id_col = id_col in work_columns
 
     gap_row_positions = set()
     if gap_enabled:
@@ -833,7 +863,7 @@ def _evaluate_global_recovery(
                 <= latest_rec["sensors"][sensor]
                 <= limits[sensor][1]
             )
-            for sensor in NUMERIC_COLUMNS
+            for sensor in channels
         )
     )
     latest_row_quality_valid = bool(
@@ -881,7 +911,7 @@ def _evaluate_global_recovery(
         elif row_pos in missing_or_invalid_row_positions or row_pos in implausible_row_positions:
             reset_reason = "missing_invalid_or_implausible_sensor"
         else:
-            for sensor in NUMERIC_COLUMNS:
+            for sensor in channels:
                 val = rec["sensors"].get(sensor)
                 low, high = limits[sensor]
                 if val is None or not (low <= val <= high):
@@ -1137,17 +1167,19 @@ def _compute_score_and_breakdown(
 def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_time=None):
     """Audit sensor data reliability for a single motor without modifying raw inputs."""
     active_config = _merge_config(config)
+    channels = _resolve_sensor_channels(active_config)
+    id_col = _resolve_id_column(active_config)
 
     resolved_motor_id = str(motor_id) if motor_id else "Unknown Motor"
     if (
         not motor_id
         and isinstance(motor_df, pd.DataFrame)
         and not motor_df.empty
-        and "motor_id" in motor_df.columns
+        and id_col in motor_df.columns
     ):
         non_empty_ids = [
             str(v).strip()
-            for v in motor_df["motor_id"].tolist()
+            for v in motor_df[id_col].tolist()
             if not _is_missing_value(v)
         ]
         if non_empty_ids:
@@ -1210,9 +1242,14 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
         }
 
     work_df = motor_df.copy()
-    audit = _classify_cells(work_df, source_timezone=active_config.get("source_timezone"))
+    audit = _classify_cells(
+        work_df,
+        source_timezone=active_config.get("source_timezone"),
+        sensor_channels=channels,
+        id_column=id_col,
+    )
     ts_meta = audit["timestamp_meta"]
-    dup_info = _check_duplicates(audit["parsed_rows"])
+    dup_info = _check_duplicates(audit["parsed_rows"], sensor_channels=channels)
     ordered_rows = _build_chronological_valid_series(audit["parsed_rows"])
     valid_ts_count = ts_meta["valid_count"]
     conflicting_ts_strs = {
@@ -1236,7 +1273,7 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
     )
 
     implausible_items, plausible_series = _check_plausibility(
-        ordered_rows, active_config, conflicting_timestamps=conflicting_ts_strs
+        ordered_rows, active_config, conflicting_timestamps=conflicting_ts_strs, sensor_channels=channels
     )
     spike_items = _check_sudden_spikes(
         plausible_series,
@@ -1246,7 +1283,7 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
     flatline_items = _check_flatlines(plausible_series, active_config)
     stale_info = _check_staleness(ordered_rows, active_config, reference_time)
     usable_channels = sum(
-        1 for sensor in NUMERIC_COLUMNS if len(plausible_series.get(sensor, [])) >= 2
+        1 for sensor in channels if len(plausible_series.get(sensor, [])) >= 2
     )
 
     issue_counts = {
@@ -1499,6 +1536,30 @@ def assess_motor_data_quality(motor_df, motor_id=None, config=None, reference_ti
         "plausibility_limits": deepcopy(active_config["plausibility_limits"]),
         "settings_disclaimer": QUALITY_SETTINGS_DISCLAIMER,
     }
+
+
+def assess_asset_data_quality(
+    asset_df,
+    asset_type="motor",
+    asset_id=None,
+    config=None,
+    reference_time=None,
+):
+    """Asset-aware data-quality assessment delegating to the asset_registry schema."""
+    from src.asset_registry import build_quality_config_for_asset, resolve_asset_id_column
+
+    asset_cfg = build_quality_config_for_asset(asset_type, overrides=config)
+    resolved_id_col = resolve_asset_id_column(asset_df, asset_type)
+    asset_cfg["id_column"] = resolved_id_col
+    report = assess_motor_data_quality(
+        asset_df,
+        motor_id=asset_id,
+        config=asset_cfg,
+        reference_time=reference_time,
+    )
+    report["asset_type"] = asset_cfg["asset_type"]
+    report["asset_id"] = report["motor_id"]
+    return report
 
 
 def assess_fleet_data_quality(df, config=None, reference_time=None):

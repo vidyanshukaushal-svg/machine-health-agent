@@ -357,6 +357,7 @@ def generate_motor_report_pdf(
     data_quality=None,
     dataset_label=DEFAULT_DATASET_LABEL,
     maintenance_decision=None,
+    telemetry_metadata=None,
 ):
     """Generate a professional PDF maintenance report in memory and return PDF bytes."""
     if not isinstance(motor_analysis, dict):
@@ -1065,6 +1066,10 @@ def generate_motor_report_pdf(
         )
     )
     elements.append(disclaimer_box)
+
+    if isinstance(telemetry_metadata, dict) and telemetry_metadata:
+        elements.append(Spacer(1, 10))
+        _append_telemetry_metadata_section(elements, telemetry_metadata, _build_report_styles())
 
     doc.build(elements)
     pdf_bytes = buffer.getvalue()
@@ -2452,3 +2457,924 @@ def generate_audit_report_pdf(audit_report_data, generated_at=None):
     buffer.close()
     return pdf_bytes
 
+
+# ---------------------------------------------------------------------------
+# Phase 2D: Individual Pump & Factory Intelligence PDF Reports
+# ---------------------------------------------------------------------------
+
+_FACTORY_URGENCY_TIERS = (
+    URGENCY_VERIFY_TELEMETRY,
+    URGENCY_URGENT_REVIEW,
+    URGENCY_PRIORITY_INSPECTION,
+    URGENCY_ELEVATED_WATCHLIST,
+    URGENCY_ROUTINE_MONITORING,
+)
+
+
+def _format_report_num(value, decimals=2):
+    """Format finite numeric values cleanly without fabricating missing numbers."""
+    if value is None or isinstance(value, bool):
+        return "N/A"
+    try:
+        num = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return "N/A"
+    if not math.isfinite(num):
+        return "N/A"
+    return f"{num:.{decimals}f}"
+
+
+def _draw_report_page_chrome(header_label, report_date_str):
+    """Return ReportLab onFirstPage/onLaterPages callback drawing header and footer."""
+    safe_header = _clean_pdf_text(header_label or "Industrial AI Factory Intelligence Platform")[:90]
+    safe_date = _clean_pdf_text(report_date_str or "")[:40]
+
+    def _draw(canvas, doc):
+        canvas.saveState()
+        width, height = letter
+        canvas.setFont("Helvetica", 7.5)
+        canvas.setFillColor(colors.HexColor("#64748B"))
+        canvas.drawString(40, height - 24, safe_header)
+        canvas.drawRightString(width - 40, height - 24, safe_date)
+        canvas.setStrokeColor(colors.HexColor("#CBD5E1"))
+        canvas.setLineWidth(0.5)
+        canvas.line(40, height - 28, width - 40, height - 28)
+
+        canvas.line(40, 28, width - 40, 28)
+        canvas.drawString(
+            40,
+            17,
+            "Industrial AI Factory Intelligence Platform · Simulated Telemetry Notice",
+        )
+        canvas.drawRightString(width - 40, 17, f"Page {doc.page}")
+        canvas.restoreState()
+
+    return _draw
+
+
+def _style_standard_table(table, header_bg="#E2E8F0", stripe_bg="#F8FAFC"):
+    """Apply consistent borders, padding, and alternating row backgrounds to a Table."""
+    table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor(header_bg)),
+                ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.white, colors.HexColor(stripe_bg)]),
+                ("BOX", (0, 0), (-1, -1), 0.75, colors.HexColor("#CBD5E1")),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#CBD5E1")),
+                ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                ("TOPPADDING", (0, 0), (-1, -1), 4),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+                ("LEFTPADDING", (0, 0), (-1, -1), 5),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 5),
+            ]
+        )
+    )
+    return table
+
+
+def _make_notice_box(text_html, body_style, bg_hex="#FEF2F2", border_hex="#DC2626"):
+    """Render an emphasized callout box for untrusted telemetry or fail-closed notices."""
+    tbl = Table(
+        [[Paragraph(text_html, body_style)]],
+        colWidths=[7.3 * inch],
+    )
+    tbl.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor(bg_hex)),
+                ("BOX", (0, 0), (-1, -1), 0.9, colors.HexColor(border_hex)),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ]
+        )
+    )
+    return tbl
+
+
+def _append_telemetry_metadata_section(elements, telemetry_metadata, styles):
+    """Append optional multi-source provenance & integrity section when supplied."""
+    if not isinstance(telemetry_metadata, dict) or not telemetry_metadata:
+        return
+
+    elements.append(Paragraph("Section G — Telemetry Provenance & Multi-Source Integrity", styles["section"]))
+    prov_list = telemetry_metadata.get("provenances") or []
+    proto_list = telemetry_metadata.get("protocols") or []
+    endpoints = telemetry_metadata.get("endpoints") or []
+    sim_status = telemetry_metadata.get("simulation_status", "Unknown")
+
+    rows = [
+        [
+            Paragraph("<b>Attribute</b>", styles["cell"]),
+            Paragraph("<b>Verified Telemetry Metadata</b>", styles["cell"]),
+        ],
+        [
+            Paragraph("Source Provenance", styles["cell"]),
+            Paragraph(xml_escape(_safe_table_text(", ".join(str(x) for x in prov_list), default="Unknown")), styles["cell"]),
+        ],
+        [
+            Paragraph("Protocol & Endpoint (Redacted)", styles["cell"]),
+            Paragraph(
+                xml_escape(
+                    _safe_table_text(
+                        f"Protocols: {', '.join(str(x) for x in proto_list) or 'N/A'} | "
+                        f"Endpoints: {', '.join(str(x) for x in endpoints) or 'N/A'}",
+                        max_chars=260,
+                    )
+                ),
+                styles["cell"],
+            ),
+        ],
+        [
+            Paragraph("Simulation Status", styles["cell"]),
+            Paragraph(xml_escape(_safe_text(sim_status)), styles["cell"]),
+        ],
+        [
+            Paragraph("Unit Verification", styles["cell"]),
+            Paragraph(xml_escape(_safe_text(telemetry_metadata.get("unit_verification"))), styles["cell"]),
+        ],
+        [
+            Paragraph("Timestamp Alignment", styles["cell"]),
+            Paragraph(xml_escape(_safe_text(telemetry_metadata.get("timestamp_alignment"))), styles["cell"]),
+        ],
+        [
+            Paragraph("Data Completeness", styles["cell"]),
+            Paragraph(xml_escape(_safe_text(telemetry_metadata.get("data_completeness"))), styles["cell"]),
+        ],
+        [
+            Paragraph("Duplicates & Conflicts", styles["cell"]),
+            Paragraph(
+                xml_escape(
+                    _safe_table_text(
+                        f"Duplicates={telemetry_metadata.get('duplicate_count', 0)}, "
+                        f"Conflicts={telemetry_metadata.get('conflict_count', 0)}, "
+                        f"Ambiguous={telemetry_metadata.get('ambiguous_count', 0)}",
+                        max_chars=220,
+                    )
+                ),
+                styles["cell"],
+            ),
+        ],
+        [
+            Paragraph("Eligibility & Snapshot Approval", styles["cell"]),
+            Paragraph(
+                xml_escape(
+                    _safe_table_text(
+                        f"Eligibility={_safe_text(telemetry_metadata.get('analysis_eligibility'))} | "
+                        f"Approval={_safe_text(telemetry_metadata.get('approval_status'))} | "
+                        f"Snapshot={_safe_text(telemetry_metadata.get('snapshot_hash'))}",
+                        max_chars=260,
+                    )
+                ),
+                styles["cell"],
+            ),
+        ],
+        [
+            Paragraph("Maintenance-Decision Trust", styles["cell"]),
+            Paragraph(xml_escape(_safe_text(telemetry_metadata.get("maintenance_decision_trust"))), styles["cell"]),
+        ],
+    ]
+    tbl = Table(rows, colWidths=[2.1 * inch, 5.2 * inch], repeatRows=1)
+    _style_standard_table(tbl)
+    elements.append(tbl)
+
+
+def build_pump_report_data(pump_analysis, dataset_label=None, generated_at=None, telemetry_metadata=None):
+    """Normalize a single pump_analysis payload into a structured report dictionary."""
+    from src.asset_registry import PUMP_SPEC
+
+    pa = pump_analysis if isinstance(pump_analysis, dict) else {}
+    raw_pid = pa.get("pump_id") or pa.get("asset_id")
+    pump_id = str(raw_pid).strip() if isinstance(raw_pid, str) and raw_pid.strip() else "Unknown Pump"
+    asset_type = str(pa.get("asset_type") or PUMP_SPEC.asset_type).strip() or "pump"
+
+    dq = pa.get("data_quality") if isinstance(pa.get("data_quality"), dict) else {}
+    ts_integrity = (
+        pa.get("timestamp_integrity")
+        if isinstance(pa.get("timestamp_integrity"), dict)
+        else (dq.get("timestamp_integrity") if isinstance(dq.get("timestamp_integrity"), dict) else {})
+    )
+    recovery = dq.get("recovery") if isinstance(dq.get("recovery"), dict) else {}
+    stats = pa.get("statistics") if isinstance(pa.get("statistics"), dict) else {}
+    sensor_results = pa.get("sensor_results") if isinstance(pa.get("sensor_results"), dict) else {}
+    trend_results = pa.get("trend_results") if isinstance(pa.get("trend_results"), dict) else {}
+    persistence = pa.get("persistence_results") if isinstance(pa.get("persistence_results"), dict) else {}
+
+    validated_dec, dec_error = _validate_and_normalize_decision_for_pdf(
+        pa.get("maintenance_decision"),
+        expected_motor_id=pump_id if pump_id != "Unknown Pump" else None,
+    )
+    is_trusted = bool(dq.get("is_analysis_trusted", False)) and validated_dec is not None and bool(
+        validated_dec.get("is_analysis_trusted", False)
+    )
+
+    if validated_dec is None:
+        decision_block = {
+            "urgency": URGENCY_VERIFY_TELEMETRY,
+            "priority": "Verify Telemetry",
+            "confidence_level": "Low",
+            "deterministic_summary": (
+                "Telemetry or decision validation failed; Verify Telemetry First before acting on equipment condition."
+            ),
+            "recommended_action": (
+                "Inspect sensor timestamps, missing/invalid values, and recovery metadata before maintenance action."
+            ),
+            "validation_error": dec_error or "Maintenance decision payload missing or invalid.",
+            "validated": False,
+        }
+    else:
+        decision_block = {
+            **validated_dec,
+            "validation_error": None,
+            "validated": True,
+        }
+
+    report_dt = (
+        _safe_text(generated_at)
+        if generated_at
+        else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+    return {
+        "pump_id": pump_id,
+        "asset_id": pump_id,
+        "asset_type": asset_type,
+        "asset_display_type": PUMP_SPEC.display_name,
+        "dataset_label": _resolve_dataset_label(dataset_label or "Built-in Simulated Pump Dataset"),
+        "generated_at": report_dt,
+        "overall_status": _safe_text(pa.get("overall_status"), default="Insufficient Data"),
+        "sensor_results": sensor_results,
+        "statistics": stats,
+        "trend_results": trend_results,
+        "persistence_results": persistence,
+        "data_quality": dq,
+        "timestamp_integrity": ts_integrity,
+        "recovery": recovery,
+        "is_analysis_trusted": is_trusted,
+        "decision": decision_block,
+        "telemetry_metadata": dict(telemetry_metadata) if isinstance(telemetry_metadata, dict) else None,
+        "disclaimer": _safe_text(
+            pa.get("disclaimer"),
+            default=(
+                f"{QUALITY_SETTINGS_DISCLAIMER} {DECISION_DISCLAIMER} "
+                "Pump thresholds and telemetry in this report are simulated for engineering demonstration."
+            ),
+        ),
+    }
+
+
+def generate_pump_report_pdf(pump_analysis, dataset_label=None, generated_at=None, telemetry_metadata=None):
+    """Generate an in-memory PDF report for a single Industrial Pump."""
+    data = build_pump_report_data(
+        pump_analysis,
+        dataset_label=dataset_label,
+        generated_at=generated_at,
+        telemetry_metadata=telemetry_metadata,
+    )
+    styles = _build_report_styles()
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=letter,
+        leftMargin=40,
+        rightMargin=40,
+        topMargin=40,
+        bottomMargin=40,
+        title=f"Industrial Pump Health Report - {data['pump_id']}",
+        pageCompression=0,
+    )
+
+    elements = []
+    # Section A: Report Identification & Disclaimer
+    elements.append(Paragraph("Industrial Pump Health & Telemetry Report", styles["title"]))
+    elements.append(
+        Paragraph(
+            f"Asset: <b>{xml_escape(_safe_text(data['pump_id']))}</b> "
+            f"({xml_escape(_safe_text(data['asset_display_type']))} / asset_type={xml_escape(_safe_text(data['asset_type']))}) "
+            f"· Dataset: {xml_escape(_safe_text(data['dataset_label']))} "
+            f"· Generated: {xml_escape(_safe_text(data['generated_at']))}",
+            styles["subtitle"],
+        )
+    )
+    elements.append(
+        _build_disclaimer_box(
+            styles["disclaimer"],
+            custom_text=f"<b>Simulation & Decision Notice:</b> {xml_escape(data['disclaimer'])}",
+        )
+    )
+    elements.append(Spacer(1, 8))
+
+    # Section B: Executive Summary
+    elements.append(Paragraph("Section B — Executive Summary", styles["section"]))
+    dq = data["data_quality"]
+    dec = data["decision"]
+    trust_label = "Trusted" if data["is_analysis_trusted"] else "UNTRUSTED (Verify Telemetry First)"
+    exec_rows = [
+        [
+            Paragraph("<b>Metric</b>", styles["cell"]),
+            Paragraph("<b>Value</b>", styles["cell"]),
+            Paragraph("<b>Details</b>", styles["cell"]),
+        ],
+        [
+            Paragraph("Pump Identifier", styles["cell"]),
+            Paragraph(xml_escape(_safe_text(data["pump_id"])), styles["cell"]),
+            Paragraph(f"asset_type: {xml_escape(_safe_text(data['asset_type']))}", styles["cell"]),
+        ],
+        [
+            Paragraph("Equipment Condition", styles["cell"]),
+            Paragraph(xml_escape(_safe_text(data["overall_status"])), styles["cell"]),
+            Paragraph("Derived from pump channel threshold & trend analysis.", styles["cell"]),
+        ],
+        [
+            Paragraph("Telemetry Trust", styles["cell"]),
+            Paragraph(xml_escape(trust_label), styles["cell"]),
+            Paragraph(xml_escape(_safe_table_text(dq.get("trust_summary"), default="No trust summary provided.")), styles["cell"]),
+        ],
+        [
+            Paragraph("Data Quality Score", styles["cell"]),
+            Paragraph(
+                f"{_format_report_num(dq.get('quality_score'), 1)} / 100 "
+                f"({xml_escape(_safe_text(dq.get('quality_category'), default='Unknown'))})",
+                styles["cell"],
+            ),
+            Paragraph("Includes timestamp integrity, plausibility, flatline, and recovery checks.", styles["cell"]),
+        ],
+        [
+            Paragraph("Maintenance Urgency", styles["cell"]),
+            Paragraph(xml_escape(_safe_text(dec.get("urgency"))), styles["cell"]),
+            Paragraph(f"Priority: {xml_escape(_safe_text(dec.get('priority')))}", styles["cell"]),
+        ],
+    ]
+    exec_tbl = Table(exec_rows, colWidths=[1.6 * inch, 2.1 * inch, 3.6 * inch], repeatRows=1)
+    _style_standard_table(exec_tbl)
+    elements.append(exec_tbl)
+
+    if not data["is_analysis_trusted"] or not dec.get("validated", False):
+        elements.append(Spacer(1, 6))
+        warn_reason = dec.get("validation_error") or dq.get("trust_summary") or "Telemetry failed trust or recovery checks."
+        elements.append(
+            _make_notice_box(
+                f"<b>UNTRUSTED TELEMETRY WARNING — Verify Telemetry First:</b> {xml_escape(_safe_text(warn_reason))}",
+                styles["body"],
+            )
+        )
+
+    # Section C: Sensor Statistics (5 Pump Channels)
+    from src.asset_registry import PUMP_SPEC
+
+    elements.append(Paragraph("Section C — Sensor Statistics (All 5 Pump Channels)", styles["section"]))
+    stat_rows = [
+        [
+            Paragraph("<b>Sensor</b>", styles["cell"]),
+            Paragraph("<b>Unit</b>", styles["cell"]),
+            Paragraph("<b>Status</b>", styles["cell"]),
+            Paragraph("<b>Latest</b>", styles["cell"]),
+            Paragraph("<b>Mean</b>", styles["cell"]),
+            Paragraph("<b>Median</b>", styles["cell"]),
+            Paragraph("<b>Min / Max</b>", styles["cell"]),
+            Paragraph("<b>Std</b>", styles["cell"]),
+            Paragraph("<b>Avail.</b>", styles["cell"]),
+        ]
+    ]
+    for ch in PUMP_SPEC.sensor_channels:
+        s = data["statistics"].get(ch, {}) if isinstance(data["statistics"], dict) else {}
+        unit = PUMP_SPEC.channel_units.get(ch, "")
+        sensor_label = ch.replace("_", " ").title()
+        status_val = _safe_text(data["sensor_results"].get(ch), default="N/A")
+        latest_val = _format_report_num(s.get("latest_valid_reading"))
+        mean_val = _format_report_num(s.get("mean"))
+        median_val = _format_report_num(s.get("median"))
+        min_val = _format_report_num(s.get("min"))
+        max_val = _format_report_num(s.get("max"))
+        std_val = _format_report_num(s.get("std"))
+        avail_val = _format_report_num(s.get("availability_pct"), 1)
+        valid_c = s.get("valid_count", 0)
+        obs_c = s.get("observation_count", 0)
+        stat_rows.append(
+            [
+                Paragraph(xml_escape(sensor_label), styles["cell"]),
+                Paragraph(xml_escape(unit), styles["cell"]),
+                Paragraph(xml_escape(status_val), styles["cell"]),
+                Paragraph(latest_val, styles["cell"]),
+                Paragraph(mean_val, styles["cell"]),
+                Paragraph(median_val, styles["cell"]),
+                Paragraph(f"{min_val} / {max_val}", styles["cell"]),
+                Paragraph(std_val, styles["cell"]),
+                Paragraph(f"{avail_val}% ({valid_c}/{obs_c})", styles["cell"]),
+            ]
+        )
+
+    stat_tbl = Table(
+        stat_rows,
+        colWidths=[1.2 * inch, 0.55 * inch, 0.75 * inch, 0.65 * inch, 0.65 * inch, 0.65 * inch, 1.1 * inch, 0.55 * inch, 1.2 * inch],
+        repeatRows=1,
+    )
+    _style_standard_table(stat_tbl)
+    elements.append(stat_tbl)
+
+    # Section D: Historical Trends & Persistence
+    elements.append(Paragraph("Section D — Historical Trends & Persistence", styles["section"]))
+    pers = data["persistence_results"]
+    pers_status = _safe_text(pers.get("overall_persistence_status"), default="N/A")
+    pers_sensors = pers.get("persistent_sensors") or []
+    pers_str = ", ".join(str(x) for x in pers_sensors) if pers_sensors else "None"
+    elements.append(
+        Paragraph(
+            f"<b>Overall Persistence:</b> {xml_escape(pers_status)} · "
+            f"<b>Persistent Channels:</b> {xml_escape(pers_str)}",
+            styles["body"],
+        )
+    )
+    trend_rows = [
+        [
+            Paragraph("<b>Channel</b>", styles["cell"]),
+            Paragraph("<b>Direction</b>", styles["cell"]),
+            Paragraph("<b>Earlier Avg</b>", styles["cell"]),
+            Paragraph("<b>Recent Avg</b>", styles["cell"]),
+            Paragraph("<b>Change Ratio</b>", styles["cell"]),
+            Paragraph("<b>Dynamics</b>", styles["cell"]),
+        ]
+    ]
+    for ch in PUMP_SPEC.sensor_channels:
+        tr = data["trend_results"].get(ch, {}) if isinstance(data["trend_results"], dict) else {}
+        raw_dyn = tr.get("dynamics")
+        if isinstance(raw_dyn, dict):
+            spacing = raw_dyn.get("timestamp_spacing") if isinstance(raw_dyn.get("timestamp_spacing"), dict) else {}
+            dyn_text = (
+                f"{_safe_text(raw_dyn.get('direction'), default='N/A')} | "
+                f"rate/obs={_format_report_num(raw_dyn.get('rate_per_observation'))} | "
+                f"rate/hr={_format_report_num(raw_dyn.get('rate_per_hour'))}"
+            )
+            if spacing.get("note"):
+                dyn_text = f"{dyn_text} ({spacing['note']})"
+        else:
+            dyn_text = _safe_text(raw_dyn, default="N/A")
+        trend_rows.append(
+            [
+                Paragraph(xml_escape(ch.replace("_", " ").title()), styles["cell"]),
+                Paragraph(xml_escape(_safe_text(tr.get("direction"), default="N/A")), styles["cell"]),
+                Paragraph(_format_report_num(tr.get("earlier_avg")), styles["cell"]),
+                Paragraph(_format_report_num(tr.get("recent_avg")), styles["cell"]),
+                Paragraph(_format_report_num(tr.get("change_ratio"), 3), styles["cell"]),
+                Paragraph(xml_escape(_safe_table_text(dyn_text)), styles["cell"]),
+            ]
+        )
+    trend_tbl = Table(
+        trend_rows,
+        colWidths=[1.35 * inch, 1.15 * inch, 0.95 * inch, 0.95 * inch, 1.0 * inch, 1.9 * inch],
+        repeatRows=1,
+    )
+    _style_standard_table(trend_tbl)
+    elements.append(trend_tbl)
+
+    # Section E: Data Quality, Timestamp Integrity & Recovery State
+    elements.append(Paragraph("Section E — Data Quality, Timestamp Integrity & Recovery State", styles["section"]))
+    ts_int = data["timestamp_integrity"]
+    rec = data["recovery"]
+    issue_counts = dq.get("issue_counts") if isinstance(dq.get("issue_counts"), dict) else {}
+    issue_summary = ", ".join(f"{k}: {v}" for k, v in sorted(issue_counts.items()) if v) or "None recorded"
+    rec_streak = (
+        f"{rec.get('consecutive_clean_observations', 'N/A')} / {rec.get('required_clean_streak', 'N/A')}"
+        if rec
+        else "Missing"
+    )
+    dq_rows = [
+        [
+            Paragraph("<b>Quality Dimension</b>", styles["cell"]),
+            Paragraph("<b>State</b>", styles["cell"]),
+            Paragraph("<b>Detail</b>", styles["cell"]),
+        ],
+        [
+            Paragraph("Timestamp Integrity", styles["cell"]),
+            Paragraph(
+                "Passed" if ts_int.get("integrity_passed") is True else "FAILED / UNVERIFIED",
+                styles["cell"],
+            ),
+            Paragraph(
+                xml_escape(_safe_table_text(ts_int.get("summary") or ts_int.get("failure_reason"), default="Timestamp check completed.")),
+                styles["cell"],
+            ),
+        ],
+        [
+            Paragraph("Global Recovery State", styles["cell"]),
+            Paragraph(
+                f"Achieved={_safe_text(rec.get('recovery_achieved'))} (Streak: {xml_escape(rec_streak)})"
+                if rec
+                else "MISSING / INVALID",
+                styles["cell"],
+            ),
+            Paragraph(
+                f"latest_valid={_safe_text(rec.get('latest_observation_valid'))}, "
+                f"freshness_valid={_safe_text(rec.get('current_freshness_valid'))}, "
+                f"penalties_released={_safe_text(rec.get('historical_penalties_released'))}, "
+                f"last_reset={xml_escape(_safe_text(rec.get('last_reset_reason')))}"
+                if rec
+                else "Canonical 11-field recovery metadata absent; fail-closed enforced.",
+                styles["cell"],
+            ),
+        ],
+        [
+            Paragraph("Issue Counts", styles["cell"]),
+            Paragraph(xml_escape(issue_summary), styles["cell"]),
+            Paragraph(
+                xml_escape(_safe_table_text("; ".join(str(x) for x in (dq.get("findings") or [])[:4]), default="No quality findings.")),
+                styles["cell"],
+            ),
+        ],
+    ]
+    dq_tbl = Table(dq_rows, colWidths=[1.6 * inch, 2.2 * inch, 3.5 * inch], repeatRows=1)
+    _style_standard_table(dq_tbl)
+    elements.append(dq_tbl)
+
+    # Section F: Deterministic Maintenance Decision
+    elements.append(Paragraph("Section F — Maintenance Decision", styles["section"]))
+    dec_rows = [
+        [
+            Paragraph("<b>Field</b>", styles["cell"]),
+            Paragraph("<b>Authoritative Deterministic Output</b>", styles["cell"]),
+        ],
+        [
+            Paragraph("Urgency Tier", styles["cell"]),
+            Paragraph(xml_escape(_safe_text(dec.get("urgency"))), styles["cell"]),
+        ],
+        [
+            Paragraph("Priority", styles["cell"]),
+            Paragraph(xml_escape(_safe_text(dec.get("priority"))), styles["cell"]),
+        ],
+        [
+            Paragraph("Validation Status", styles["cell"]),
+            Paragraph(
+                "Verified Deterministic Payload"
+                if dec.get("validated")
+                else f"Fail-Closed ({xml_escape(_safe_text(dec.get('validation_error')))})",
+                styles["cell"],
+            ),
+        ],
+        [
+            Paragraph("Deterministic Summary", styles["cell"]),
+            Paragraph(xml_escape(_safe_table_text(dec.get("deterministic_summary"), max_chars=500)), styles["cell"]),
+        ],
+        [
+            Paragraph("Recommended Action", styles["cell"]),
+            Paragraph(xml_escape(_safe_table_text(dec.get("recommended_action"), max_chars=500)), styles["cell"]),
+        ],
+    ]
+    dec_tbl = Table(dec_rows, colWidths=[1.8 * inch, 5.5 * inch], repeatRows=1)
+    _style_standard_table(dec_tbl)
+    elements.append(dec_tbl)
+
+    _append_telemetry_metadata_section(elements, data.get("telemetry_metadata"), styles)
+
+    chrome_cb = _draw_report_page_chrome(
+        f"Pump Report · {data['pump_id']}",
+        data["generated_at"],
+    )
+    doc.build(elements, onFirstPage=chrome_cb, onLaterPages=chrome_cb)
+    pdf_bytes = buffer.getvalue()
+    buffer.close()
+    return pdf_bytes
+
+
+def build_factory_report_data(
+    motor_bundle,
+    pump_bundle,
+    motor_decision_builder=None,
+    dataset_label=None,
+    generated_at=None,
+    telemetry_metadata=None,
+):
+    """Aggregate actual motor and pump analysis outputs into a Factory Intelligence report dict."""
+    motor_analyses = (
+        motor_bundle.get("motor_analyses", {})
+        if isinstance(motor_bundle, dict) and not motor_bundle.get("error")
+        else {}
+    )
+    pump_analyses = (
+        pump_bundle.get("pump_analyses", {})
+        if isinstance(pump_bundle, dict) and not pump_bundle.get("error")
+        else {}
+    )
+
+    condition_counts = {
+        "Normal": 0,
+        "Warning": 0,
+        "Critical": 0,
+        "Insufficient Data": 0,
+    }
+    trusted_count = 0
+    untrusted_count = 0
+    urgency_counts = {tier: 0 for tier in _FACTORY_URGENCY_TIERS}
+    asset_rows = []
+
+    for mid in sorted(motor_analyses.keys()):
+        ma = motor_analyses[mid] if isinstance(motor_analyses[mid], dict) else {}
+        status = ma.get("overall_status", "Insufficient Data")
+        condition_counts[status if status in condition_counts else "Insufficient Data"] += 1
+        dq = ma.get("data_quality") if isinstance(ma.get("data_quality"), dict) else {}
+
+        raw_dec = None
+        if callable(motor_decision_builder):
+            try:
+                raw_dec = motor_decision_builder(mid, ma)
+            except Exception:
+                raw_dec = None
+        elif isinstance(ma.get("maintenance_decision"), dict):
+            raw_dec = ma.get("maintenance_decision")
+
+        validated_dec, _ = _validate_and_normalize_decision_for_pdf(
+            raw_dec,
+            expected_motor_id=mid,
+        )
+        trusted = bool(
+            ma.get("is_analysis_trusted", dq.get("is_analysis_trusted", False))
+        ) and (validated_dec is not None and bool(validated_dec.get("is_analysis_trusted", False)))
+
+        if trusted:
+            trusted_count += 1
+        else:
+            untrusted_count += 1
+
+        urgency = (
+            validated_dec["urgency"]
+            if validated_dec is not None and validated_dec.get("urgency") in urgency_counts
+            else URGENCY_VERIFY_TELEMETRY
+        )
+        urgency_counts[urgency] += 1
+        asset_rows.append(
+            {
+                "asset_type": "Electric Motor",
+                "asset_id": str(mid),
+                "condition": _safe_text(status, default="Insufficient Data"),
+                "trust": "Trusted" if trusted else "UNTRUSTED",
+                "urgency": urgency,
+                "quality_score": _format_report_num(dq.get("quality_score"), 1),
+            }
+        )
+
+    for pid in sorted(pump_analyses.keys()):
+        pa = pump_analyses[pid] if isinstance(pump_analyses[pid], dict) else {}
+        status = pa.get("overall_status", "Insufficient Data")
+        condition_counts[status if status in condition_counts else "Insufficient Data"] += 1
+        dq = pa.get("data_quality") if isinstance(pa.get("data_quality"), dict) else {}
+
+        validated_dec, _ = _validate_and_normalize_decision_for_pdf(
+            pa.get("maintenance_decision"),
+            expected_motor_id=pid,
+        )
+        trusted = bool(dq.get("is_analysis_trusted", False)) and (
+            validated_dec is not None and bool(validated_dec.get("is_analysis_trusted", False))
+        )
+        if trusted:
+            trusted_count += 1
+        else:
+            untrusted_count += 1
+
+        urgency = (
+            validated_dec["urgency"]
+            if validated_dec is not None and validated_dec.get("urgency") in urgency_counts
+            else URGENCY_VERIFY_TELEMETRY
+        )
+        urgency_counts[urgency] += 1
+        asset_rows.append(
+            {
+                "asset_type": "Industrial Pump",
+                "asset_id": str(pid),
+                "condition": _safe_text(status, default="Insufficient Data"),
+                "trust": "Trusted" if trusted else "UNTRUSTED",
+                "urgency": urgency,
+                "quality_score": _format_report_num(dq.get("quality_score"), 1),
+            }
+        )
+
+    from src.asset_registry import list_registered_asset_types
+
+    motor_count = len(motor_analyses)
+    pump_count = len(pump_analyses)
+    total_assets = motor_count + pump_count
+    registered_types = list_registered_asset_types()
+    active_type_count = (1 if motor_count > 0 else 0) + (1 if pump_count > 0 else 0)
+
+    if total_assets == 0:
+        interpretation = (
+            "No motor or pump telemetry is currently loaded. Upload valid telemetry or restore the "
+            "built-in simulated datasets before making maintenance decisions."
+        )
+    elif untrusted_count > 0:
+        interpretation = (
+            f"{untrusted_count} of {total_assets} monitored assets have UNTRUSTED telemetry and are gated "
+            f"to '{URGENCY_VERIFY_TELEMETRY}'. Untrusted assets must not be treated as healthy; "
+            f"verify timestamps, missing/implausible readings, and recovery streaks before scheduling maintenance."
+        )
+    elif urgency_counts[URGENCY_URGENT_REVIEW] > 0 or urgency_counts[URGENCY_PRIORITY_INSPECTION] > 0:
+        interpretation = (
+            f"All {total_assets} monitored assets have trusted telemetry. "
+            f"{urgency_counts[URGENCY_URGENT_REVIEW]} require {URGENCY_URGENT_REVIEW} and "
+            f"{urgency_counts[URGENCY_PRIORITY_INSPECTION]} require {URGENCY_PRIORITY_INSPECTION}."
+        )
+    else:
+        interpretation = (
+            f"All {total_assets} monitored assets have trusted telemetry with no urgent escalations "
+            f"({urgency_counts[URGENCY_ELEVATED_WATCHLIST]} on Elevated Watchlist, "
+            f"{urgency_counts[URGENCY_ROUTINE_MONITORING]} on Routine Monitoring)."
+        )
+
+    report_dt = (
+        _safe_text(generated_at)
+        if generated_at
+        else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    )
+
+    return {
+        "registered_asset_types": registered_types,
+        "active_asset_types_count": active_type_count,
+        "motor_count": motor_count,
+        "pump_count": pump_count,
+        "total_assets": total_assets,
+        "condition_counts": condition_counts,
+        "trusted_count": trusted_count,
+        "untrusted_count": untrusted_count,
+        "urgency_counts": urgency_counts,
+        "asset_rows": asset_rows,
+        "interpretation": interpretation,
+        "dataset_label": _resolve_dataset_label(dataset_label or "Unified Factory Telemetry (Motors & Pumps)"),
+        "generated_at": report_dt,
+        "telemetry_metadata": dict(telemetry_metadata) if isinstance(telemetry_metadata, dict) else None,
+        "disclaimer": (
+            f"{QUALITY_SETTINGS_DISCLAIMER} {DECISION_DISCLAIMER} "
+            "Asset counts, condition statuses, and urgency tiers reflect simulated factory telemetry "
+            "and must not be used as sole operational authority."
+        ),
+    }
+
+
+def generate_factory_report_pdf(factory_report_data, generated_at=None):
+    """Generate an in-memory Factory Intelligence PDF report across motors and pumps."""
+    data = factory_report_data if isinstance(factory_report_data, dict) else {}
+    report_dt = _safe_text(generated_at or data.get("generated_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))
+    dataset_label = _resolve_dataset_label(data.get("dataset_label") or "Unified Factory Telemetry")
+    styles = _build_report_styles()
+
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=letter,
+        leftMargin=40,
+        rightMargin=40,
+        topMargin=40,
+        bottomMargin=40,
+        title="Industrial AI Factory Intelligence Report",
+        pageCompression=0,
+    )
+
+    elements = []
+    elements.append(Paragraph("Industrial AI Factory Intelligence Report", styles["title"]))
+    elements.append(
+        Paragraph(
+            f"Scope: <b>Motors & Pumps</b> · Dataset: {xml_escape(dataset_label)} "
+            f"· Generated: {xml_escape(report_dt)}",
+            styles["subtitle"],
+        )
+    )
+
+    # Section A: Factory Summary
+    elements.append(Paragraph("Section A — Factory Summary", styles["section"]))
+    reg_types = ", ".join(str(t) for t in (data.get("registered_asset_types") or [])) or "motor, pump"
+    summary_rows = [
+        [
+            Paragraph("<b>Factory Metric</b>", styles["cell"]),
+            Paragraph("<b>Count / Value</b>", styles["cell"]),
+            Paragraph("<b>Notes</b>", styles["cell"]),
+        ],
+        [
+            Paragraph("Registered Asset Types", styles["cell"]),
+            Paragraph(xml_escape(reg_types), styles["cell"]),
+            Paragraph(f"Active types with telemetry: {data.get('active_asset_types_count', 0)}", styles["cell"]),
+        ],
+        [
+            Paragraph("Electric Motors", styles["cell"]),
+            Paragraph(str(data.get("motor_count", 0)), styles["cell"]),
+            Paragraph("Analyzed via existing motor health & decision engine.", styles["cell"]),
+        ],
+        [
+            Paragraph("Industrial Pumps", styles["cell"]),
+            Paragraph(str(data.get("pump_count", 0)), styles["cell"]),
+            Paragraph("Analyzed via 5-channel pump health & decision engine.", styles["cell"]),
+        ],
+        [
+            Paragraph("Total Monitored Assets", styles["cell"]),
+            Paragraph(str(data.get("total_assets", 0)), styles["cell"]),
+            Paragraph("Combined active motors and pumps.", styles["cell"]),
+        ],
+    ]
+    summary_tbl = Table(summary_rows, colWidths=[1.8 * inch, 1.5 * inch, 4.0 * inch], repeatRows=1)
+    _style_standard_table(summary_tbl)
+    elements.append(summary_tbl)
+
+    # Section B: Equipment Condition Counts
+    elements.append(Paragraph("Section B — Equipment Condition Counts", styles["section"]))
+    cond_counts = data.get("condition_counts") if isinstance(data.get("condition_counts"), dict) else {}
+    cond_rows = [
+        [Paragraph("<b>Equipment Condition</b>", styles["cell"]), Paragraph("<b>Asset Count</b>", styles["cell"])]
+    ]
+    for status_name in ("Normal", "Warning", "Critical", "Insufficient Data"):
+        cond_rows.append(
+            [Paragraph(xml_escape(status_name), styles["cell"]), Paragraph(str(cond_counts.get(status_name, 0)), styles["cell"])]
+        )
+    cond_tbl = Table(cond_rows, colWidths=[3.65 * inch, 3.65 * inch], repeatRows=1)
+    _style_standard_table(cond_tbl)
+    elements.append(cond_tbl)
+
+    # Section C: Telemetry Trust Counts
+    elements.append(Paragraph("Section C — Telemetry Trust Counts", styles["section"]))
+    trust_rows = [
+        [Paragraph("<b>Telemetry Trust State</b>", styles["cell"]), Paragraph("<b>Asset Count</b>", styles["cell"])],
+        [Paragraph("Trusted", styles["cell"]), Paragraph(str(data.get("trusted_count", 0)), styles["cell"])],
+        [Paragraph("UNTRUSTED (Verify Telemetry First)", styles["cell"]), Paragraph(str(data.get("untrusted_count", 0)), styles["cell"])],
+    ]
+    trust_tbl = Table(trust_rows, colWidths=[3.65 * inch, 3.65 * inch], repeatRows=1)
+    _style_standard_table(trust_tbl)
+    elements.append(trust_tbl)
+
+    # Section D: 5-Tier Urgency Distribution
+    elements.append(Paragraph("Section D — 5-Tier Maintenance Urgency Distribution", styles["section"]))
+    urg_counts = data.get("urgency_counts") if isinstance(data.get("urgency_counts"), dict) else {}
+    urg_rows = [
+        [Paragraph("<b>Urgency Tier</b>", styles["cell"]), Paragraph("<b>Asset Count</b>", styles["cell"])]
+    ]
+    for tier in _FACTORY_URGENCY_TIERS:
+        urg_rows.append(
+            [Paragraph(xml_escape(tier), styles["cell"]), Paragraph(str(urg_counts.get(tier, 0)), styles["cell"])]
+        )
+    urg_tbl = Table(urg_rows, colWidths=[4.5 * inch, 2.8 * inch], repeatRows=1)
+    _style_standard_table(urg_tbl)
+    elements.append(urg_tbl)
+
+    # Section E: Asset Register Summary Table
+    elements.append(Paragraph("Section E — Asset Register Summary Table", styles["section"]))
+    asset_rows = data.get("asset_rows") if isinstance(data.get("asset_rows"), list) else []
+    if asset_rows:
+        reg_rows = [
+            [
+                Paragraph("<b>Asset Type</b>", styles["cell"]),
+                Paragraph("<b>Asset ID</b>", styles["cell"]),
+                Paragraph("<b>Condition</b>", styles["cell"]),
+                Paragraph("<b>Telemetry Trust</b>", styles["cell"]),
+                Paragraph("<b>Maintenance Urgency</b>", styles["cell"]),
+                Paragraph("<b>Quality</b>", styles["cell"]),
+            ]
+        ]
+        for row in asset_rows:
+            reg_rows.append(
+                [
+                    Paragraph(xml_escape(_safe_text(row.get("asset_type"))), styles["cell"]),
+                    Paragraph(xml_escape(_safe_text(row.get("asset_id"))), styles["cell"]),
+                    Paragraph(xml_escape(_safe_text(row.get("condition"))), styles["cell"]),
+                    Paragraph(xml_escape(_safe_text(row.get("trust"))), styles["cell"]),
+                    Paragraph(xml_escape(_safe_text(row.get("urgency"))), styles["cell"]),
+                    Paragraph(xml_escape(_safe_text(row.get("quality_score"))), styles["cell"]),
+                ]
+            )
+        reg_tbl = Table(
+            reg_rows,
+            colWidths=[1.15 * inch, 1.05 * inch, 1.05 * inch, 1.05 * inch, 2.25 * inch, 0.75 * inch],
+            repeatRows=1,
+        )
+        _style_standard_table(reg_tbl)
+        elements.append(reg_tbl)
+    else:
+        elements.append(
+            _make_notice_box(
+                "<b>No Asset Telemetry Loaded:</b> Asset register is currently empty.",
+                styles["body"],
+                bg_hex="#FFFBEB",
+                border_hex="#D97706",
+            )
+        )
+
+    # Section F: Engineering Interpretation & Disclaimer
+    elements.append(Paragraph("Section F — Engineering Interpretation & Disclaimer", styles["section"]))
+    elements.append(
+        Paragraph(
+            xml_escape(_safe_text(data.get("interpretation"))),
+            styles["body"],
+        )
+    )
+    elements.append(Spacer(1, 8))
+    elements.append(
+        _build_disclaimer_box(
+            styles["disclaimer"],
+            custom_text=f"<b>Disclaimer:</b> {xml_escape(_safe_text(data.get('disclaimer')))}",
+        )
+    )
+
+    _append_telemetry_metadata_section(elements, data.get("telemetry_metadata"), styles)
+
+    chrome_cb = _draw_report_page_chrome(
+        "Industrial AI Factory Intelligence Report",
+        report_dt,
+    )
+    doc.build(elements, onFirstPage=chrome_cb, onLaterPages=chrome_cb)
+    pdf_bytes = buffer.getvalue()
+    buffer.close()
+    return pdf_bytes
