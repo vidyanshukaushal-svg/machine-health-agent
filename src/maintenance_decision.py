@@ -159,20 +159,46 @@ def _build_default_service_context(service_records=None):
     }
 
 
-def _resolve_motor_id(analysis, hist, dyn, pers, prio):
-    """Resolve motor identifier from supplied inputs without inventing missing data."""
+def _resolve_motor_id(analysis, hist, dyn, pers, prio, asset_type=None):
+    """Resolve asset identifier from supplied inputs without inventing missing data."""
     candidates = [
         analysis.get("motor_name"),
         analysis.get("motor_id"),
+        analysis.get("pump_id"),
+        analysis.get("asset_id"),
         prio.get("motor_id"),
+        prio.get("asset_id"),
         hist.get("motor_id"),
+        hist.get("asset_id"),
         pers.get("motor_id"),
+        pers.get("asset_id"),
         dyn.get("motor_id"),
+        dyn.get("asset_id"),
     ]
     for item in candidates:
         if isinstance(item, str) and item.strip():
             return item.strip()
+    if isinstance(asset_type, str) and asset_type.strip().lower() == "pump":
+        return "Unknown Pump"
     return "Unknown Motor"
+
+
+def _resolve_expected_sensors(expected_sensors=None, asset_type=None):
+    """Resolve expected sensor channel tuple from explicit list, asset_registry, or motor default."""
+    if expected_sensors is not None:
+        if not isinstance(expected_sensors, (list, tuple)):
+            raise ValueError("expected_sensors must be a non-empty list or tuple of sensor names")
+        cleaned = tuple(s.strip() for s in expected_sensors if isinstance(s, str) and s.strip())
+        if not cleaned:
+            raise ValueError("expected_sensors must contain at least one valid sensor name")
+        return cleaned
+
+    if isinstance(asset_type, str) and asset_type.strip():
+        from src.asset_registry import get_asset_spec
+
+        return get_asset_spec(asset_type).sensor_channels
+
+    return KNOWN_SENSORS
 
 
 def _resolve_overall_status(analysis, prio):
@@ -741,9 +767,11 @@ def _resolve_persistence_metadata(pers, required_count):
     }
 
 
-def _extract_ordered_sensors(sensor_results, hist, dyn, pers, sensor_metrics):
-    """Collect known and any extra custom sensor channel names deterministically."""
-    ordered = list(KNOWN_SENSORS)
+def _extract_ordered_sensors(
+    sensor_results, hist, dyn, pers, sensor_metrics, expected_sensors=KNOWN_SENSORS
+):
+    """Collect expected and any extra custom sensor channel names deterministically."""
+    ordered = list(expected_sensors)
     for mapping in (
         sensor_results,
         _as_dict(hist.get("sensor_trends")),
@@ -1426,6 +1454,8 @@ def _build_maintenance_decision_impl(
     data_quality=None,
     service_records=None,
     require_recovery=None,
+    expected_sensors=None,
+    asset_type=None,
 ):
     """Internal implementation for deterministic maintenance decisions."""
     analysis = _as_dict(motor_analysis)
@@ -1434,12 +1464,25 @@ def _build_maintenance_decision_impl(
     pers = _as_dict(persistence)
     metrics = _as_dict(sensor_metrics)
     prio = _as_dict(priority_info)
+    dq_dict = _as_dict(data_quality)
 
-    motor_id = _resolve_motor_id(analysis, hist, dyn, pers, prio)
+    resolved_asset_type = (
+        asset_type
+        or analysis.get("asset_type")
+        or dq_dict.get("asset_type")
+    )
+    resolved_expected_sensors = _resolve_expected_sensors(
+        expected_sensors=expected_sensors,
+        asset_type=resolved_asset_type,
+    )
+
+    motor_id = _resolve_motor_id(
+        analysis, hist, dyn, pers, prio, asset_type=resolved_asset_type
+    )
     overall_status, invalid_overall_status = _resolve_overall_status(analysis, prio)
     reading_count, _ = _resolve_reading_count(analysis, hist, dyn, pers, prio)
     sensor_results = _as_dict(analysis.get("sensor_results"))
-    missing_expected_sensors = [s for s in KNOWN_SENSORS if s not in sensor_results]
+    missing_expected_sensors = [s for s in resolved_expected_sensors if s not in sensor_results]
     quality_meta = _resolve_quality_metadata(
         analysis, prio, data_quality, require_recovery=require_recovery
     )
@@ -1481,7 +1524,7 @@ def _build_maintenance_decision_impl(
     has_persistence_metadata_issue = pers_meta["has_persistence_metadata_issue"]
 
     ordered_sensors = _extract_ordered_sensors(
-        sensor_results, hist, dyn, pers, metrics
+        sensor_results, hist, dyn, pers, metrics, expected_sensors=resolved_expected_sensors
     )
 
     urgency, urgency_level, detected_pattern = _classify_urgency_and_pattern(
@@ -1703,6 +1746,7 @@ def _build_maintenance_decision_impl(
 
     result = {
         "motor_id": motor_id,
+        "asset_id": motor_id,
         "overall_status": overall_status,
         "urgency": urgency,
         "urgency_level": urgency_level,
@@ -1721,6 +1765,8 @@ def _build_maintenance_decision_impl(
         "service_context": service_context,
         "disclaimer": DECISION_DISCLAIMER,
     }
+    if isinstance(resolved_asset_type, str) and resolved_asset_type.strip():
+        result["asset_type"] = resolved_asset_type.strip().lower()
     if quality_meta.get("recovery") is not None:
         result["recovery"] = quality_meta["recovery"]
     return result
@@ -1735,6 +1781,8 @@ def build_maintenance_decision(
     priority_info=None,
     data_quality=None,
     service_records=None,
+    expected_sensors=None,
+    asset_type=None,
 ):
     """Build a deterministic, evidence-linked maintenance decision recommendation.
 
@@ -1751,6 +1799,8 @@ def build_maintenance_decision(
         data_quality=data_quality,
         service_records=service_records,
         require_recovery=True,
+        expected_sensors=expected_sensors,
+        asset_type=asset_type,
     )
 
 
@@ -1763,6 +1813,8 @@ def build_maintenance_decision_legacy_compat(
     priority_info=None,
     data_quality=None,
     service_records=None,
+    expected_sensors=None,
+    asset_type=None,
 ):
     """Explicit legacy/test compatibility wrapper without recovery-contract enforcement.
 
@@ -1779,6 +1831,8 @@ def build_maintenance_decision_legacy_compat(
         data_quality=data_quality,
         service_records=service_records,
         require_recovery=False,
+        expected_sensors=expected_sensors,
+        asset_type=asset_type,
     )
 
 
