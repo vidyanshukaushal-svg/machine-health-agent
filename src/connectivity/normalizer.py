@@ -8,7 +8,6 @@ from typing import Any
 
 import pandas as pd
 
-from src.asset_registry import get_asset_spec
 from src.connectivity.models import (
     AssetSensorMapping,
     NormalizedTelemetryRecord,
@@ -40,6 +39,8 @@ def normalize_protocol_reading(
     if recv_dt.tzinfo is None:
         recv_dt = recv_dt.replace(tzinfo=timezone.utc)
     recv_iso = recv_dt.isoformat()
+
+    from src.asset_registry import get_asset_spec
 
     spec = get_asset_spec(mapping.asset_type)
     expected_unit = spec.channel_units.get(mapping.sensor_name, mapping.expected_unit)
@@ -142,6 +143,8 @@ def normalized_records_to_wide_dataframe(
     Rows without a source_timestamp are preserved with None timestamp so downstream
     data_quality / telemetry_ingestion checks never silently drop missing-timestamp rows.
     """
+    from src.asset_registry import get_asset_spec
+
     spec = get_asset_spec(asset_type)
     cols = ["timestamp", spec.id_column, *spec.sensor_channels]
     filtered = [r for r in records if r.asset_type == spec.asset_type]

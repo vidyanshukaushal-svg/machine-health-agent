@@ -106,6 +106,17 @@ print("CORE_REGISTRY_ISOLATED_OK")
 
     def test_connectivity_wildcard_and_named_imports_compatible(self):
         code = """
+import sys
+from importlib.abc import MetaPathFinder
+
+class _ProtectedBlocker(MetaPathFinder):
+    def find_spec(self, fullname, path, target=None):
+        if fullname == "src.asset_registry" or fullname.startswith("src.pump_"):
+            raise ModuleNotFoundError(f"Blocked in clean-clone isolation test: {fullname}")
+        return None
+
+sys.meta_path.insert(0, _ProtectedBlocker())
+
 import src.connectivity as conn_pkg
 from src.connectivity import *  # noqa: F403
 from src.connectivity import (
@@ -117,6 +128,26 @@ from src.connectivity import (
 )
 for name in conn_pkg.__all__:
     assert hasattr(conn_pkg, name), f"Missing exported symbol: {name}"
+assert "src.asset_registry" not in sys.modules
+
+try:
+    normalize_protocol_reading(
+        mapping=AssetSensorMapping(
+            source_key="motor/temp",
+            asset_type="motor",
+            asset_id="Motor_01",
+            sensor_name="temperature",
+            expected_unit="C",
+        ),
+        raw_value=60.0,
+        source_timestamp="2026-12-24T00:00:00+00:00",
+        source_protocol="mqtt",
+        source_endpoint_id="mqtt://127.0.0.1:1883",
+    )
+    raise AssertionError("Expected ModuleNotFoundError when src.asset_registry is blocked")
+except ModuleNotFoundError as exc:
+    assert "asset_registry" in str(exc)
+
 print("WILDCARD_OK", len(conn_pkg.__all__))
 """
         res = subprocess.run(
