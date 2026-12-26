@@ -131,6 +131,79 @@ class TestPostgresRepositoryContractAndErrors(unittest.TestCase):
         self.assertIsInstance(map_postgres_error(_FakePgError("other", "42601"), "ctx"), StoragePersistenceError)
 
 
+class TestPostgresRepositoryPoolConfigure(unittest.TestCase):
+    def test_pool_configure_callback_commits_and_leaves_idle(self):
+        from unittest.mock import patch
+        import src.storage.postgres_repository as pg_mod
+
+        class _FakeConn:
+            def __init__(self) -> None:
+                self.row_factory = None
+                self.statements: list[str] = []
+                self.in_transaction = False
+                self.commit_count = 0
+
+            def execute(self, sql: str):
+                self.statements.append(sql)
+                self.in_transaction = True
+                return self
+
+            def commit(self) -> None:
+                self.commit_count += 1
+                self.in_transaction = False
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return False
+
+        captured: dict[str, object] = {}
+        fake_conn = _FakeConn()
+
+        class _FakePool:
+            def __init__(self, *, configure=None, **kwargs) -> None:
+                captured["configure"] = configure
+                captured["kwargs"] = kwargs
+                if configure is not None:
+                    configure(fake_conn)
+                    if fake_conn.in_transaction:
+                        raise AssertionError("connection left in status INTRANS by configure function")
+
+            def wait(self, timeout: float | None = None) -> None:
+                return None
+
+            def connection(self):
+                return fake_conn
+
+            def close(self) -> None:
+                return None
+
+        class _FakePoolModule:
+            class ConnectionPool(_FakePool):
+                @staticmethod
+                def check_connection(conn) -> None:
+                    return None
+
+        with (
+            patch.object(pg_mod, "_PSYCOPG_IMPORT_ERROR", None),
+            patch.object(pg_mod, "psycopg_pool", _FakePoolModule),
+            patch.object(pg_mod, "dict_row", object()),
+            patch.object(pg_mod, "apply_postgres_migrations"),
+        ):
+            repo = PostgresTelemetryRepository(dsn="postgresql://user:pw@127.0.0.1:5432/mhi")
+            repo.initialize()
+            try:
+                self.assertEqual(
+                    fake_conn.statements,
+                    ["SET TIME ZONE 'UTC'", "SET statement_timeout = 30000"],
+                )
+                self.assertEqual(fake_conn.commit_count, 1)
+                self.assertFalse(fake_conn.in_transaction)
+            finally:
+                repo.close()
+
+
 @unittest.skipUnless(
     bool(_PG_TEST_DSN) and psycopg is not None,
     "MHI_TEST_PG_DSN is not configured (or psycopg libpq unavailable); skipping live PostgreSQL integration tests.",
@@ -156,6 +229,13 @@ class TestPostgresRepositoryIntegration(unittest.TestCase):
     def test_full_postgres_lifecycle_multisite_audit_and_concurrency(self):
         with PostgresTelemetryRepository(dsn=_PG_TEST_DSN) as repo:
             self._clean_pg(repo)
+            with repo._connection() as conn:
+                tz_row = conn.execute("SHOW TIME ZONE").fetchone()
+                to_row = conn.execute("SHOW statement_timeout").fetchone()
+                self.assertIsNotNone(tz_row)
+                self.assertEqual(str(next(iter(tz_row.values()))).strip().upper(), "UTC")
+                self.assertIsNotNone(to_row)
+                self.assertIn(str(next(iter(to_row.values()))).strip().lower(), {"30s", "30000ms"})
             health = repo.check_storage_health()
             self.assertTrue(health.healthy)
             self.assertEqual(health.schema_version, POSTGRES_SCHEMA_VERSION)

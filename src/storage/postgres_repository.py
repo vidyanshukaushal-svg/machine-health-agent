@@ -153,6 +153,7 @@ class PostgresTelemetryRepository(TelemetryRepository):
             conn.row_factory = dict_row
             conn.execute("SET TIME ZONE 'UTC'")
             conn.execute(f"SET statement_timeout = {int(stmt_timeout_ms)}")
+            conn.commit()
 
         pool: psycopg_pool.ConnectionPool | None = None
         try:
