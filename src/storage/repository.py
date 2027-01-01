@@ -569,3 +569,154 @@ class SecurityRepository(Protocol):
         actor_username: str | None,
         actor_role: str | None,
     ) -> None: ...
+
+
+FEEDBACK_CATEGORIES: tuple[str, ...] = (
+    "CONFIRMED_FAULT",
+    "FALSE_POSITIVE",
+    "MISSED_FAULT",
+    "MAINTENANCE_COMPLETED",
+    "SENSOR_DEFECT",
+    "REGIME_CHANGE",
+)
+
+REVIEW_STATUSES: tuple[str, ...] = (
+    "ACCEPTED",
+    "DISPUTED",
+    "SUPERSEDED",
+)
+
+MAX_GOVERNANCE_COMMENT_LEN = 2000
+
+
+def normalize_feedback_category(category: str) -> str:
+    norm = str(category or "").strip().upper()
+    if norm not in FEEDBACK_CATEGORIES:
+        raise ValueError(
+            f"Unsupported feedback_category '{category}'. Supported: {FEEDBACK_CATEGORIES}."
+        )
+    return norm
+
+
+def normalize_review_status(status: str) -> str:
+    norm = str(status or "").strip().upper()
+    if norm not in REVIEW_STATUSES:
+        raise ValueError(
+            f"Unsupported review_status '{status}'. Supported: {REVIEW_STATUSES}."
+        )
+    return norm
+
+
+def normalize_governance_comment(
+    comment: str | None, *, field_name: str = "comment"
+) -> str | None:
+    if comment is None:
+        return None
+    cleaned = "".join(ch for ch in str(comment) if ch >= " " or ch in ("\n", "\t")).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_GOVERNANCE_COMMENT_LEN:
+        raise ValueError(
+            f"{field_name} exceeds maximum length of {MAX_GOVERNANCE_COMMENT_LEN} characters."
+        )
+    return cleaned
+
+
+def normalize_optional_governance_label(
+    value: str | None, *, field_name: str, max_len: int = 128
+) -> str | None:
+    if value is None:
+        return None
+    cleaned = str(value).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_len:
+        raise ValueError(f"{field_name} exceeds maximum length of {max_len} characters.")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class FeedbackReviewRecord:
+    """Immutable append-only review event for a maintenance feedback submission."""
+
+    review_id: str
+    feedback_id: str
+    site_id: str
+    review_status: str
+    reviewed_by_user_id: str
+    reviewed_by_username: str
+    reviewed_role: str
+    reviewed_at_utc: str
+    supersedes_review_id: str | None = None
+    review_comment: str | None = None
+    seq_id: int | None = None
+
+
+@dataclass(frozen=True)
+class MaintenanceFeedbackRecord:
+    """Immutable operator feedback submission linked to an analysis result and snapshot."""
+
+    feedback_id: str
+    site_id: str
+    result_id: int
+    snapshot_hash: str
+    asset_type: str
+    asset_id: str
+    feedback_category: str
+    submitted_by_user_id: str
+    submitted_by_username: str
+    submitted_role: str
+    submitted_at_utc: str
+    observed_severity: str | None = None
+    actual_fault_label: str | None = None
+    operator_comment: str | None = None
+    client_submission_id: str | None = None
+    effective_review_status: str = "PENDING_REVIEW"
+    latest_review: FeedbackReviewRecord | None = None
+    reviews: tuple[FeedbackReviewRecord, ...] = ()
+
+
+@runtime_checkable
+class GovernanceRepository(Protocol):
+    """Runtime-checkable protocol for maintenance feedback and governance persistence."""
+
+    def submit_maintenance_feedback(
+        self,
+        *,
+        result_id: int,
+        snapshot_hash: str,
+        asset_type: str,
+        asset_id: str,
+        feedback_category: str,
+        site_id: str = "default",
+        observed_severity: str | None = None,
+        actual_fault_label: str | None = None,
+        operator_comment: str | None = None,
+        client_submission_id: str | None = None,
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> MaintenanceFeedbackRecord: ...
+
+    def add_feedback_review(
+        self,
+        *,
+        feedback_id: str,
+        review_status: str,
+        site_id: str = "default",
+        supersedes_review_id: str | None = None,
+        review_comment: str | None = None,
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> FeedbackReviewRecord: ...
+
+    def list_maintenance_feedback(
+        self,
+        *,
+        site_id: str = "default",
+        asset_type: str | None = None,
+        asset_id: str | None = None,
+        result_id: int | None = None,
+        limit: int = 100,
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> list[MaintenanceFeedbackRecord]: ...

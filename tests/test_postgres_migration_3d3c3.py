@@ -462,7 +462,7 @@ def _populate_rich_sqlite_v4(db_path: Path) -> dict[str, object]:
 
 class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
     def test_table_inventory_and_parent_before_child_order(self):
-        self.assertEqual(len(MIGRATION_TABLE_ORDER), 14)
+        self.assertEqual(len(MIGRATION_TABLE_ORDER), 16)
         self.assertEqual(set(TABLE_SPECS.keys()), set(MIGRATION_TABLE_ORDER))
         idx = {name: i for i, name in enumerate(MIGRATION_TABLE_ORDER)}
         self.assertLess(idx["sites"], idx["user_site_access"])
@@ -473,6 +473,8 @@ class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
         self.assertLess(idx["telemetry_records"], idx["snapshot_telemetry_links"])
         self.assertLess(idx["analysis_snapshots"], idx["approval_tokens"])
         self.assertLess(idx["approval_tokens"], idx["analysis_results"])
+        self.assertLess(idx["analysis_results"], idx["maintenance_feedback"])
+        self.assertLess(idx["maintenance_feedback"], idx["feedback_reviews"])
         self.assertEqual(
             set(IDENTITY_SEQUENCE_COLUMNS),
             {
@@ -481,6 +483,7 @@ class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
                 ("approval_tokens", "token_id"),
                 ("analysis_results", "result_id"),
                 ("audit_events", "seq_id"),
+                ("feedback_reviews", "seq_id"),
             },
         )
 
@@ -529,13 +532,13 @@ class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
             sq_conn = open_sqlite_readonly(db_path)
             try:
                 # Non-empty domain table
-                pg_nonempty = _FakePgConnection(schema_version=1, table_counts={"users": 1})
+                pg_nonempty = _FakePgConnection(schema_version=POSTGRES_SCHEMA_VERSION, table_counts={"users": 1})
                 with self.assertRaises(StorageIntegrityError):
                     run_dry_run(sq_conn, pg_nonempty)
 
                 # Non-bootstrap site row
                 pg_bad_site = _FakePgConnection(
-                    schema_version=1,
+                    schema_version=POSTGRES_SCHEMA_VERSION,
                     site_rows=[{"site_id": "plant_west", "display_name": "Plant West", "is_active": True}],
                 )
                 with self.assertRaises(StorageIntegrityError):
@@ -543,7 +546,7 @@ class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
 
                 # Exact bootstrap default site is accepted
                 pg_bootstrap = _FakePgConnection(
-                    schema_version=1,
+                    schema_version=POSTGRES_SCHEMA_VERSION,
                     site_rows=[{"site_id": "default", "display_name": "Default Factory Site", "is_active": True}],
                 )
                 ok = run_dry_run(sq_conn, pg_bootstrap, batch_size=2)
@@ -557,7 +560,7 @@ class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
             _populate_rich_sqlite_v4(db_path)
             sq_conn = open_sqlite_readonly(db_path)
             try:
-                fake_pg = _FakePgConnection(schema_version=1)
+                fake_pg = _FakePgConnection(schema_version=POSTGRES_SCHEMA_VERSION)
 
                 def _boom(table_name: str) -> None:
                     if table_name == "analysis_snapshots":
@@ -568,7 +571,7 @@ class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
                 self.assertTrue(fake_pg.rolled_back)
 
                 # Safe retry succeeds
-                fake_pg2 = _FakePgConnection(schema_version=1)
+                fake_pg2 = _FakePgConnection(schema_version=POSTGRES_SCHEMA_VERSION)
                 res = run_migration(sq_conn, fake_pg2, batch_size=2)
                 self.assertTrue(fake_pg2.committed)
                 self.assertEqual(res["migrated_row_counts"]["telemetry_records"], 3)
@@ -795,6 +798,7 @@ class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
             "approval_tokens": (2, 1),
             "analysis_results": (0, 0),  # empty table case
             "audit_events": (12, 12),
+            "feedback_reviews": (3, 3),
         }
         base_meta = {
             ("telemetry_records", "id"): ("public", "telemetry_records_id_seq"),
@@ -802,6 +806,7 @@ class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
             ("approval_tokens", "token_id"): ("custom_schema", 'approval"tokens_seq'),
             ("analysis_results", "result_id"): ("public", "analysis_results_result_id_seq"),
             ("audit_events", "seq_id"): ("public", "audit_events_seq_id_seq"),
+            ("feedback_reviews", "seq_id"): ("public", "feedback_reviews_seq_id_seq"),
         }
         base_states: dict[str, tuple[int, bool] | Exception] = {
             '"public"."telemetry_records_id_seq"': (10, True),
@@ -809,6 +814,7 @@ class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
             '"custom_schema"."approval""tokens_seq"': (2, True),
             '"public"."analysis_results_result_id_seq"': (1, False),
             '"public"."audit_events_seq_id_seq"': (12, True),
+            '"public"."feedback_reviews_seq_id_seq"': (3, True),
         }
 
         # 1. Valid PG16-compatible check across all 5 sequences, custom schema, and empty table

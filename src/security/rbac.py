@@ -36,6 +36,9 @@ class Permission(str, Enum):
     MANAGE_RETENTION = "manage_retention"
     MANAGE_BACKUP_RESTORE = "manage_backup_restore"
     MANAGE_SITES = "manage_sites"
+    SUBMIT_FEEDBACK = "submit_feedback"
+    REVIEW_FEEDBACK = "review_feedback"
+    VIEW_GOVERNANCE = "view_governance"
 
 
 _VIEWER_PERMS = frozenset(
@@ -43,6 +46,7 @@ _VIEWER_PERMS = frozenset(
         Permission.VIEW_DASHBOARD,
         Permission.VIEW_HISTORIAN,
         Permission.VIEW_REPORTS,
+        Permission.VIEW_GOVERNANCE,
     }
 )
 
@@ -52,6 +56,7 @@ _OPERATOR_PERMS = _VIEWER_PERMS | frozenset(
         Permission.APPROVE_SNAPSHOT,
         Permission.RUN_APPROVED_ANALYSIS,
         Permission.APPROVE_SOURCE_POLICY,
+        Permission.SUBMIT_FEEDBACK,
     }
 )
 
@@ -64,6 +69,7 @@ _ADMINISTRATOR_PERMS = _OPERATOR_PERMS | frozenset(
         Permission.MANAGE_RETENTION,
         Permission.MANAGE_BACKUP_RESTORE,
         Permission.MANAGE_SITES,
+        Permission.REVIEW_FEEDBACK,
     }
 )
 

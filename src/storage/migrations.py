@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import sqlite3
 
-CURRENT_SCHEMA_VERSION = 4
+CURRENT_SCHEMA_VERSION = 5
 
 _V1_DDL = (
     """
@@ -453,6 +453,124 @@ _V4_DDL = (
 )
 
 
+_V5_DDL = (
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_snapshots_site_hash
+    ON analysis_snapshots (site_id, snapshot_hash)
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_results_site_snap_asset_id
+    ON analysis_results (site_id, snapshot_hash, asset_type, asset_id, result_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS maintenance_feedback (
+        feedback_id TEXT PRIMARY KEY,
+        site_id TEXT NOT NULL DEFAULT 'default' REFERENCES sites(site_id) ON DELETE RESTRICT,
+        snapshot_hash TEXT NOT NULL,
+        result_id INTEGER NOT NULL,
+        asset_type TEXT NOT NULL,
+        asset_id TEXT NOT NULL,
+        feedback_category TEXT NOT NULL CHECK (
+            feedback_category IN (
+                'CONFIRMED_FAULT',
+                'FALSE_POSITIVE',
+                'MISSED_FAULT',
+                'MAINTENANCE_COMPLETED',
+                'SENSOR_DEFECT',
+                'REGIME_CHANGE'
+            )
+        ),
+        observed_severity TEXT,
+        actual_fault_label TEXT,
+        operator_comment TEXT CHECK (operator_comment IS NULL OR length(operator_comment) <= 2000),
+        client_submission_id TEXT,
+        submitted_by_user_id TEXT NOT NULL,
+        submitted_by_username TEXT NOT NULL,
+        submitted_role TEXT NOT NULL,
+        submitted_at_utc TEXT NOT NULL,
+        UNIQUE (site_id, feedback_id),
+        FOREIGN KEY (site_id, snapshot_hash, asset_type, asset_id, result_id)
+            REFERENCES analysis_results(site_id, snapshot_hash, asset_type, asset_id, result_id)
+            ON DELETE RESTRICT
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_feedback_idempotency
+    ON maintenance_feedback (site_id, submitted_by_user_id, client_submission_id)
+    WHERE client_submission_id IS NOT NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_feedback_site_result
+    ON maintenance_feedback (site_id, result_id, submitted_at_utc)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_feedback_site_asset
+    ON maintenance_feedback (site_id, asset_type, asset_id, submitted_at_utc)
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_maintenance_feedback_no_update
+    BEFORE UPDATE ON maintenance_feedback
+    BEGIN
+        SELECT RAISE(ABORT, 'maintenance_feedback is immutable');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_maintenance_feedback_no_delete
+    BEFORE DELETE ON maintenance_feedback
+    BEGIN
+        SELECT RAISE(ABORT, 'maintenance_feedback is immutable');
+    END
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS feedback_reviews (
+        review_id TEXT PRIMARY KEY,
+        site_id TEXT NOT NULL DEFAULT 'default',
+        feedback_id TEXT NOT NULL,
+        review_status TEXT NOT NULL CHECK (
+            review_status IN ('ACCEPTED', 'DISPUTED', 'SUPERSEDED')
+        ),
+        supersedes_review_id TEXT,
+        review_comment TEXT CHECK (review_comment IS NULL OR length(review_comment) <= 2000),
+        reviewed_by_user_id TEXT NOT NULL,
+        reviewed_by_username TEXT NOT NULL,
+        reviewed_role TEXT NOT NULL,
+        reviewed_at_utc TEXT NOT NULL,
+        CHECK (supersedes_review_id IS NULL OR supersedes_review_id <> review_id),
+        UNIQUE (site_id, feedback_id, review_id),
+        FOREIGN KEY (site_id, feedback_id)
+            REFERENCES maintenance_feedback(site_id, feedback_id)
+            ON DELETE RESTRICT,
+        FOREIGN KEY (site_id, feedback_id, supersedes_review_id)
+            REFERENCES feedback_reviews(site_id, feedback_id, review_id)
+            ON DELETE RESTRICT
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_reviews_single_supersession
+    ON feedback_reviews (supersedes_review_id)
+    WHERE supersedes_review_id IS NOT NULL
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_reviews_site_feedback
+    ON feedback_reviews (site_id, feedback_id, reviewed_at_utc)
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_feedback_reviews_no_update
+    BEFORE UPDATE ON feedback_reviews
+    BEGIN
+        SELECT RAISE(ABORT, 'feedback_reviews is append-only');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_feedback_reviews_no_delete
+    BEFORE DELETE ON feedback_reviews
+    BEGIN
+        SELECT RAISE(ABORT, 'feedback_reviews is append-only');
+    END
+    """,
+)
+
+
 def get_schema_version(conn: sqlite3.Connection) -> int:
     """Return the highest applied schema version, or 0 if uninitialized."""
     cur = conn.execute(
@@ -542,6 +660,13 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
                 (4, now_iso),
+            )
+        if current < 5:
+            for stmt in _V5_DDL:
+                conn.execute(stmt)
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
+                (5, now_iso),
             )
         fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
         if fk_violations:

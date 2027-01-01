@@ -2128,3 +2128,423 @@ class PostgresTelemetryRepository(TelemetryRepository):
                     )
             except psycopg.Error as exc:
                 raise map_postgres_error(exc, "revoke_user_site_access") from exc
+
+    # ------------------------------------------------------------------
+    # GovernanceRepository implementation (Stage 3D.4B)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_review_record(row: dict[str, Any]) -> Any:
+        from src.storage.repository import FeedbackReviewRecord
+
+        return FeedbackReviewRecord(
+            review_id=str(row["review_id"]),
+            feedback_id=str(row["feedback_id"]),
+            site_id=str(row["site_id"]),
+            review_status=str(row["review_status"]),
+            reviewed_by_user_id=str(row["reviewed_by_user_id"]),
+            reviewed_by_username=str(row["reviewed_by_username"]),
+            reviewed_role=str(row["reviewed_role"]),
+            reviewed_at_utc=str(_dt_to_utc_iso(row["reviewed_at_utc"])),
+            supersedes_review_id=row["supersedes_review_id"],
+            review_comment=row["review_comment"],
+            seq_id=int(row["seq_id"]) if row.get("seq_id") is not None else None,
+        )
+
+    def _load_feedback_with_reviews_pg(
+        self, conn: psycopg.Connection[Any], feedback_row: dict[str, Any]
+    ) -> Any:
+        from src.storage.repository import MaintenanceFeedbackRecord
+
+        fb_id = str(feedback_row["feedback_id"])
+        site_id = str(feedback_row["site_id"])
+        rev_rows = conn.execute(
+            """
+            SELECT * FROM feedback_reviews
+            WHERE site_id = %s AND feedback_id = %s
+            ORDER BY seq_id DESC
+            """,
+            (site_id, fb_id),
+        ).fetchall()
+        reviews = tuple(self._row_to_review_record(r) for r in rev_rows)
+        latest = reviews[0] if reviews else None
+        eff_status = latest.review_status if latest is not None else "PENDING_REVIEW"
+        return MaintenanceFeedbackRecord(
+            feedback_id=fb_id,
+            site_id=site_id,
+            result_id=int(feedback_row["result_id"]),
+            snapshot_hash=str(feedback_row["snapshot_hash"]),
+            asset_type=str(feedback_row["asset_type"]),
+            asset_id=str(feedback_row["asset_id"]),
+            feedback_category=str(feedback_row["feedback_category"]),
+            submitted_by_user_id=str(feedback_row["submitted_by_user_id"]),
+            submitted_by_username=str(feedback_row["submitted_by_username"]),
+            submitted_role=str(feedback_row["submitted_role"]),
+            submitted_at_utc=str(_dt_to_utc_iso(feedback_row["submitted_at_utc"])),
+            observed_severity=feedback_row["observed_severity"],
+            actual_fault_label=feedback_row["actual_fault_label"],
+            operator_comment=feedback_row["operator_comment"],
+            client_submission_id=feedback_row["client_submission_id"],
+            effective_review_status=eff_status,
+            latest_review=latest,
+            reviews=reviews,
+        )
+
+    def submit_maintenance_feedback(
+        self,
+        *,
+        result_id: int,
+        snapshot_hash: str,
+        asset_type: str,
+        asset_id: str,
+        feedback_category: str,
+        site_id: str = "default",
+        observed_severity: str | None = None,
+        actual_fault_label: str | None = None,
+        operator_comment: str | None = None,
+        client_submission_id: str | None = None,
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> Any:
+        from src.security.models import AuthenticationError
+        from src.security.rbac import Permission, authorize_site_access
+        from src.storage.repository import (
+            normalize_feedback_category,
+            normalize_governance_comment,
+            normalize_optional_governance_label,
+        )
+
+        if auth_service is None or not isinstance(session_secret, str) or not session_secret.strip():
+            raise AuthenticationError("Authentication required to submit maintenance feedback.")
+
+        ctx, norm_site = authorize_site_access(
+            auth_service,
+            session_secret,
+            site_id,
+            Permission.SUBMIT_FEEDBACK,
+            resource_type="maintenance_feedback",
+            resource_id=f"{asset_type}:{asset_id}:{result_id}",
+        )
+        norm_cat = normalize_feedback_category(feedback_category)
+        norm_sev = normalize_optional_governance_label(observed_severity, field_name="observed_severity", max_len=64)
+        norm_label = normalize_optional_governance_label(actual_fault_label, field_name="actual_fault_label", max_len=128)
+        norm_comment = normalize_governance_comment(operator_comment, field_name="operator_comment")
+        norm_client_id = normalize_optional_governance_label(client_submission_id, field_name="client_submission_id", max_len=128)
+        norm_atype = str(asset_type or "").strip().lower()
+        norm_aid = str(asset_id or "").strip()
+        norm_snap = str(snapshot_hash or "").strip()
+        if not norm_atype or not norm_aid or not norm_snap:
+            raise ValueError("asset_type, asset_id, and snapshot_hash must be non-empty.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connection() as conn:
+            try:
+                with conn.transaction():
+                    if norm_client_id is not None:
+                        existing = conn.execute(
+                            """
+                            SELECT * FROM maintenance_feedback
+                            WHERE site_id = %s AND submitted_by_user_id = %s AND client_submission_id = %s
+                            """,
+                            (norm_site, ctx.user_id, norm_client_id),
+                        ).fetchone()
+                        if existing is not None:
+                            if (
+                                int(existing["result_id"]) != int(result_id)
+                                or str(existing["snapshot_hash"]) != norm_snap
+                                or str(existing["asset_type"]) != norm_atype
+                                or str(existing["asset_id"]) != norm_aid
+                                or str(existing["feedback_category"]) != norm_cat
+                            ):
+                                raise StorageIntegrityError(
+                                    f"Idempotency key '{norm_client_id}' already used with different feedback parameters."
+                                )
+                            return self._load_feedback_with_reviews_pg(conn, existing)
+
+                    res_row = conn.execute(
+                        """
+                        SELECT result_id, site_id, snapshot_hash, asset_type, asset_id
+                        FROM analysis_results
+                        WHERE result_id = %s
+                        """,
+                        (int(result_id),),
+                    ).fetchone()
+                    if res_row is None:
+                        raise StorageIntegrityError(f"Referenced analysis_result {result_id} does not exist.")
+                    if str(res_row["site_id"]) != norm_site:
+                        raise StorageIntegrityError(
+                            f"Cross-site feedback rejected: result {result_id} belongs to site '{res_row['site_id']}', not '{norm_site}'."
+                        )
+                    if str(res_row["snapshot_hash"]) != norm_snap:
+                        raise StorageIntegrityError(
+                            f"Result {result_id} does not belong to snapshot '{norm_snap}'."
+                        )
+                    if str(res_row["asset_type"]) != norm_atype or str(res_row["asset_id"]) != norm_aid:
+                        raise StorageIntegrityError(
+                            f"Asset mismatch: result {result_id} belongs to {res_row['asset_type']}:{res_row['asset_id']}, "
+                            f"not {norm_atype}:{norm_aid}."
+                        )
+
+                    snap_row = conn.execute(
+                        "SELECT site_id, asset_type, asset_id FROM analysis_snapshots WHERE snapshot_hash = %s",
+                        (norm_snap,),
+                    ).fetchone()
+                    if snap_row is None:
+                        raise StorageIntegrityError(f"Referenced snapshot '{norm_snap}' does not exist.")
+                    if (
+                        str(snap_row["site_id"]) != norm_site
+                        or str(snap_row["asset_type"]) != norm_atype
+                        or str(snap_row["asset_id"]) != norm_aid
+                    ):
+                        raise StorageIntegrityError("Snapshot site/asset identity does not match feedback.")
+
+                    feedback_id = str(uuid.uuid4())
+                    conn.execute(
+                        """
+                        INSERT INTO maintenance_feedback (
+                            feedback_id, site_id, snapshot_hash, result_id, asset_type, asset_id,
+                            feedback_category, observed_severity, actual_fault_label, operator_comment,
+                            client_submission_id, submitted_by_user_id, submitted_by_username,
+                            submitted_role, submitted_at_utc
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            feedback_id,
+                            norm_site,
+                            norm_snap,
+                            int(result_id),
+                            norm_atype,
+                            norm_aid,
+                            norm_cat,
+                            norm_sev,
+                            norm_label,
+                            norm_comment,
+                            norm_client_id,
+                            ctx.user_id,
+                            ctx.username,
+                            ctx.role.value,
+                            now_iso,
+                        ),
+                    )
+                    self._insert_audit_event_in_tx(
+                        conn,
+                        occurred_at_utc=now_iso,
+                        actor_user_id=ctx.user_id,
+                        actor_username=ctx.username,
+                        actor_role=ctx.role.value,
+                        action="FEEDBACK_SUBMITTED",
+                        resource_type="maintenance_feedback",
+                        resource_id=feedback_id,
+                        outcome="SUCCESS",
+                        snapshot_hash=norm_snap,
+                        site_id=norm_site,
+                        metadata={
+                            "result_id": int(result_id),
+                            "asset_type": norm_atype,
+                            "asset_id": norm_aid,
+                            "feedback_category": norm_cat,
+                            "site_id": norm_site,
+                        },
+                    )
+                    inserted = conn.execute(
+                        "SELECT * FROM maintenance_feedback WHERE feedback_id = %s",
+                        (feedback_id,),
+                    ).fetchone()
+                    return self._load_feedback_with_reviews_pg(conn, inserted)
+            except psycopg.Error as exc:
+                if getattr(exc, "sqlstate", None) == "23505" and norm_client_id is not None:
+                    existing = conn.execute(
+                        """
+                        SELECT * FROM maintenance_feedback
+                        WHERE site_id = %s AND submitted_by_user_id = %s AND client_submission_id = %s
+                        """,
+                        (norm_site, ctx.user_id, norm_client_id),
+                    ).fetchone()
+                    if existing is not None:
+                        if (
+                            int(existing["result_id"]) != int(result_id)
+                            or str(existing["snapshot_hash"]) != norm_snap
+                            or str(existing["asset_type"]) != norm_atype
+                            or str(existing["asset_id"]) != norm_aid
+                            or str(existing["feedback_category"]) != norm_cat
+                        ):
+                            raise StorageIntegrityError(
+                                f"Idempotency key '{norm_client_id}' already used with different feedback parameters."
+                            ) from exc
+                        return self._load_feedback_with_reviews_pg(conn, existing)
+                raise map_postgres_error(exc, "submit_maintenance_feedback") from exc
+
+    def add_feedback_review(
+        self,
+        *,
+        feedback_id: str,
+        review_status: str,
+        site_id: str = "default",
+        supersedes_review_id: str | None = None,
+        review_comment: str | None = None,
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> Any:
+        from src.security.models import AuthenticationError, AuthorizationError
+        from src.security.rbac import Permission, authorize_site_access
+        from src.storage.repository import (
+            normalize_governance_comment,
+            normalize_optional_governance_label,
+            normalize_review_status,
+        )
+
+        if auth_service is None or not isinstance(session_secret, str) or not session_secret.strip():
+            raise AuthenticationError("Authentication required to review maintenance feedback.")
+
+        ctx, norm_site = authorize_site_access(
+            auth_service,
+            session_secret,
+            site_id,
+            Permission.REVIEW_FEEDBACK,
+            resource_type="feedback_review",
+            resource_id=str(feedback_id),
+        )
+        norm_status = normalize_review_status(review_status)
+        norm_comment = normalize_governance_comment(review_comment, field_name="review_comment")
+        norm_sup = normalize_optional_governance_label(
+            supersedes_review_id, field_name="supersedes_review_id", max_len=128
+        )
+        norm_fb_id = str(feedback_id or "").strip()
+        if not norm_fb_id:
+            raise ValueError("feedback_id must be non-empty.")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connection() as conn:
+            try:
+                with conn.transaction():
+                    fb_row = conn.execute(
+                        "SELECT feedback_id, site_id, snapshot_hash, submitted_by_user_id FROM maintenance_feedback WHERE feedback_id = %s",
+                        (norm_fb_id,),
+                    ).fetchone()
+                    if fb_row is None:
+                        raise StorageIntegrityError(f"Feedback '{norm_fb_id}' does not exist.")
+                    if str(fb_row["site_id"]) != norm_site:
+                        raise StorageIntegrityError(
+                            f"Cross-site review rejected: feedback '{norm_fb_id}' belongs to site '{fb_row['site_id']}', not '{norm_site}'."
+                        )
+                    if str(fb_row["submitted_by_user_id"]) == ctx.user_id:
+                        raise AuthorizationError(
+                            "Self-review is prohibited: reviewer cannot be the feedback submitter."
+                        )
+
+                    review_id = str(uuid.uuid4())
+                    if norm_sup is not None:
+                        if norm_sup == review_id:
+                            raise StorageIntegrityError("Review cannot supersede itself.")
+                        sup_row = conn.execute(
+                            "SELECT review_id, site_id, feedback_id FROM feedback_reviews WHERE review_id = %s",
+                            (norm_sup,),
+                        ).fetchone()
+                        if sup_row is None:
+                            raise StorageIntegrityError(f"Target supersedes_review_id '{norm_sup}' does not exist.")
+                        if str(sup_row["site_id"]) != norm_site or str(sup_row["feedback_id"]) != norm_fb_id:
+                            raise StorageIntegrityError(
+                                "Cross-site or cross-feedback supersession rejected."
+                            )
+                        already_sup = conn.execute(
+                            "SELECT 1 FROM feedback_reviews WHERE supersedes_review_id = %s",
+                            (norm_sup,),
+                        ).fetchone()
+                        if already_sup is not None:
+                            raise StorageIntegrityError(
+                                f"Review '{norm_sup}' has already been superseded (branching supersession prohibited)."
+                            )
+
+                    conn.execute(
+                        """
+                        INSERT INTO feedback_reviews (
+                            review_id, site_id, feedback_id, review_status, supersedes_review_id,
+                            review_comment, reviewed_by_user_id, reviewed_by_username,
+                            reviewed_role, reviewed_at_utc
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            review_id,
+                            norm_site,
+                            norm_fb_id,
+                            norm_status,
+                            norm_sup,
+                            norm_comment,
+                            ctx.user_id,
+                            ctx.username,
+                            ctx.role.value,
+                            now_iso,
+                        ),
+                    )
+                    self._insert_audit_event_in_tx(
+                        conn,
+                        occurred_at_utc=now_iso,
+                        actor_user_id=ctx.user_id,
+                        actor_username=ctx.username,
+                        actor_role=ctx.role.value,
+                        action="FEEDBACK_REVIEWED",
+                        resource_type="feedback_review",
+                        resource_id=review_id,
+                        outcome="SUCCESS",
+                        snapshot_hash=str(fb_row["snapshot_hash"]),
+                        site_id=norm_site,
+                        metadata={
+                            "feedback_id": norm_fb_id,
+                            "review_status": norm_status,
+                            "supersedes_review_id": norm_sup or "",
+                            "site_id": norm_site,
+                        },
+                    )
+                    inserted = conn.execute(
+                        "SELECT * FROM feedback_reviews WHERE review_id = %s",
+                        (review_id,),
+                    ).fetchone()
+                    return self._row_to_review_record(inserted)
+            except psycopg.Error as exc:
+                raise map_postgres_error(exc, "add_feedback_review") from exc
+
+    def list_maintenance_feedback(
+        self,
+        *,
+        site_id: str = "default",
+        asset_type: str | None = None,
+        asset_id: str | None = None,
+        result_id: int | None = None,
+        limit: int = 100,
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> list[Any]:
+        from src.security.models import AuthenticationError
+        from src.security.rbac import Permission, authorize_site_access
+
+        if auth_service is None or not isinstance(session_secret, str) or not session_secret.strip():
+            raise AuthenticationError("Authentication required to view maintenance feedback.")
+
+        _, norm_site = authorize_site_access(
+            auth_service,
+            session_secret,
+            site_id,
+            Permission.VIEW_GOVERNANCE,
+            resource_type="maintenance_feedback",
+            resource_id=str(site_id),
+        )
+        eff_limit = max(1, min(1000, int(limit)))
+        clauses = ["site_id = %s"]
+        params: list[Any] = [norm_site]
+        if asset_type is not None:
+            clauses.append("asset_type = %s")
+            params.append(str(asset_type).strip().lower())
+        if asset_id is not None:
+            clauses.append("asset_id = %s")
+            params.append(str(asset_id).strip())
+        if result_id is not None:
+            clauses.append("result_id = %s")
+            params.append(int(result_id))
+        params.append(eff_limit)
+        with self._connection() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM maintenance_feedback WHERE {' AND '.join(clauses)} "
+                "ORDER BY submitted_at_utc DESC, feedback_id DESC LIMIT %s",
+                tuple(params),
+            ).fetchall()
+            return [self._load_feedback_with_reviews_pg(conn, r) for r in rows]

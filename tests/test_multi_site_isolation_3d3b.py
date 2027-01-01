@@ -258,14 +258,14 @@ class TestStage3D3BMultiSiteIsolation(unittest.TestCase):
             repo = SQLiteTelemetryRepository(db_path)
             repo.initialize()
             try:
-                self.assertEqual(CURRENT_SCHEMA_VERSION, 4)
+                self.assertEqual(CURRENT_SCHEMA_VERSION, 5)
                 self.assertIsNotNone(repo.last_migration_backup_path)
                 bak_info = inspect_database_file(Path(repo.last_migration_backup_path))
                 self.assertTrue(bak_info.integrity_ok)
                 self.assertEqual(bak_info.schema_version, 3)
 
                 conn = repo._require_conn()
-                self.assertEqual(get_schema_version(conn), 4)
+                self.assertEqual(get_schema_version(conn), CURRENT_SCHEMA_VERSION)
                 self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
 
                 # Default site seeded and user assigned default-only
@@ -294,7 +294,7 @@ class TestStage3D3BMultiSiteIsolation(unittest.TestCase):
                     conn.execute("DELETE FROM audit_events")
 
                 # Repeated migration is idempotent
-                self.assertEqual(apply_migrations(conn), 4)
+                self.assertEqual(apply_migrations(conn), CURRENT_SCHEMA_VERSION)
             finally:
                 repo.close()
 
