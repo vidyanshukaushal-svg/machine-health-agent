@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import unittest
+from tests._auth_test_helper import attach_test_auth
 from unittest.mock import patch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -47,6 +48,7 @@ class TestDashboardDecisionCardUI(unittest.TestCase):
 
         with patch("google.genai.Client") as mock_client:
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
             self.assertFalse(at.exception)
 
@@ -105,6 +107,7 @@ class TestDashboardDecisionCardUI(unittest.TestCase):
         ).encode("utf-8")
         with patch("google.genai.Client") as mock_client:
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
             at.session_state["data_audit_workspace"] = _build_audit_workspace(
                 untrusted_csv, "untrusted_decision.csv", "fp_step2b_untrusted"
@@ -130,6 +133,7 @@ class TestDashboardDecisionCardUI(unittest.TestCase):
             side_effect=RuntimeError("simulated_history_crash_secret"),
         ):
             at_hist = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at_hist).close)
             at_hist.run()
             at_hist.sidebar.radio[0].set_value("Motor Analytics").run()
             self.assertFalse(at_hist.exception)
@@ -157,6 +161,7 @@ class TestDashboardDecisionCardUI(unittest.TestCase):
                 **patch_kwargs,
             ):
                 at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+                self.addCleanup(attach_test_auth(at).close)
                 at.run()
                 at.sidebar.radio[0].set_value("Motor Analytics").run()
                 self.assertFalse(at.exception)

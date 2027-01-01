@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import unittest
+from tests._auth_test_helper import attach_test_auth
 
 import pandas as pd
 
@@ -213,6 +214,7 @@ class TestDashboardTrendDynamicsUI(unittest.TestCase):
         from streamlit.testing.v1 import AppTest
 
         at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=20)
+        self.addCleanup(attach_test_auth(at).close)
         at.run()
         at.sidebar.radio[0].set_value("Motor Analytics").run()
         at.selectbox(key="analytics_motor").select("Motor_02").run()

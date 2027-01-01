@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from tests._auth_test_helper import attach_test_auth
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -664,6 +665,7 @@ class TestGeminiAdvisoryIsolationAndCache(unittest.TestCase):
             os.environ, {"GEMINI_API_KEY": "DUMMY_PHASE4C_SECRET"}, clear=False
         ), patch("google.genai.Client", return_value=mock_nav_instance) as mock_nav_cli:
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
             at.sidebar.radio[0].set_value("Motor Analytics").run()
             at.sidebar.radio[0].set_value("Sensor Trends").run()

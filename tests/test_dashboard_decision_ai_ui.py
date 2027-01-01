@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import sys
 import unittest
+from tests._auth_test_helper import attach_test_auth
 from unittest.mock import MagicMock, patch
 
 from google.genai import errors as genai_errors
@@ -77,6 +78,7 @@ class TestDashboardDecisionAIUI(unittest.TestCase):
             clear=False,
         ), patch("google.genai.Client", return_value=mock_instance) as mock_client:
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
 
             # Zero Gemini calls across initial load & full navigation
@@ -146,6 +148,7 @@ class TestDashboardDecisionAIUI(unittest.TestCase):
             os.environ, {"GEMINI_API_KEY": "DUMMY_STEP2C_SECRET_GATE"}, clear=False
         ), patch("google.genai.Client") as mock_client:
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
             at.session_state["data_audit_workspace"] = _build_audit_workspace(
                 untrusted_csv, "untrusted_step2c.csv", "fp_step2c_untrusted"
@@ -171,6 +174,7 @@ class TestDashboardDecisionAIUI(unittest.TestCase):
             side_effect=RuntimeError("history_down"),
         ):
             at_hist = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at_hist).close)
             at_hist.run()
             at_hist.sidebar.radio[0].set_value("Motor Analytics").run()
             self.assertFalse(at_hist.exception)
@@ -187,6 +191,7 @@ class TestDashboardDecisionAIUI(unittest.TestCase):
                 return_value=invalid_val,
             ):
                 at_bad = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+                self.addCleanup(attach_test_auth(at_bad).close)
                 at_bad.run()
                 at_bad.sidebar.radio[0].set_value("Motor Analytics").run()
                 self.assertFalse(at_bad.exception)
@@ -210,6 +215,7 @@ class TestDashboardDecisionAIUI(unittest.TestCase):
             os.environ, {"GEMINI_API_KEY": secret}, clear=False
         ), patch("google.genai.Client", return_value=mock_empty):
             at_emp = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at_emp).close)
             at_emp.run()
             at_emp.sidebar.radio[0].set_value("Motor Analytics").run()
             next(b for b in at_emp.button if b.key == "ai_btn_builtin_Motor_01").click().run()
@@ -229,6 +235,7 @@ class TestDashboardDecisionAIUI(unittest.TestCase):
             return_value="malformed-non-dict",
         ):
             at_mal = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at_mal).close)
             at_mal.run()
             at_mal.sidebar.radio[0].set_value("Motor Analytics").run()
             next(b for b in at_mal.button if b.key == "ai_btn_builtin_Motor_01").click().run()
@@ -255,6 +262,7 @@ class TestDashboardDecisionAIUI(unittest.TestCase):
                     at_auth = AppTest.from_file(
                         str(PROJECT_ROOT / "dashboard.py"), default_timeout=25
                     )
+                    self.addCleanup(attach_test_auth(at_auth).close)
                     at_auth.run()
                     at_auth.sidebar.radio[0].set_value("Motor Analytics").run()
                     next(

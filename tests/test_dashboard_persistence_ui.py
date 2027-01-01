@@ -3,6 +3,7 @@
 from pathlib import Path
 import sys
 import unittest
+from tests._auth_test_helper import attach_test_auth
 from unittest.mock import patch
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -47,6 +48,7 @@ class TestDashboardPersistenceUI(unittest.TestCase):
         from streamlit.testing.v1 import AppTest
 
         at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+        self.addCleanup(attach_test_auth(at).close)
         at.run()
         at.sidebar.radio[0].set_value("Motor Analytics").run()
 
@@ -104,6 +106,7 @@ class TestDashboardPersistenceUI(unittest.TestCase):
         ).encode("utf-8")
 
         at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+        self.addCleanup(attach_test_auth(at).close)
         at.run()
         at.session_state["data_audit_workspace"] = _build_valid_audit_ws(
             csv_bytes, "reset_test.csv", "fp_v12_reset"
@@ -133,6 +136,7 @@ class TestDashboardPersistenceUI(unittest.TestCase):
             "dashboard.analyze_motor_history", wraps=analyze_motor_history
         ) as spy_hist:
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
             at.sidebar.radio[0].set_value("Motor Analytics").run()
             at.selectbox(key="analytics_motor").select("Motor_02").run()
@@ -156,6 +160,7 @@ class TestDashboardPersistenceUI(unittest.TestCase):
             side_effect=RuntimeError("simulated_persistence_failure_secret"),
         ):
             at_err = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at_err).close)
             at_err.run()
             at_err.sidebar.radio[0].set_value("Motor Analytics").run()
             at_err.selectbox(key="analytics_motor").select("Motor_02").run()

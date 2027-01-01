@@ -6,6 +6,7 @@ import os
 import sys
 import tempfile
 import unittest
+from tests._auth_test_helper import attach_test_auth
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -1400,6 +1401,7 @@ class TestDataAudit(unittest.TestCase):
 
         with patch("google.genai.Client") as mock_client:
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=20)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
             self.assertFalse(at.exception)
 
@@ -1665,6 +1667,7 @@ class TestCorrectionValidationUI(unittest.TestCase):
             os.environ, {"GEMINI_API_KEY": "DUMMY_EX55_SECRET"}
         ):
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=20)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
             at.sidebar.radio[0].set_value("Data Audit").run()
             at.session_state["data_audit_workspace"] = {
@@ -1997,6 +2000,7 @@ class TestUnifiedDatasetFlow(unittest.TestCase):
             os.environ, {"GEMINI_API_KEY": "DUMMY_M3_SECRET"}
         ):
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
             self.assertFalse(at.exception)
 
@@ -2193,6 +2197,7 @@ class TestUnifiedDatasetFlow(unittest.TestCase):
 
         with patch("google.genai.Client") as mock_client:
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
 
             # Select Motor_03 on built-in Motor Analytics & Sensor Trends before switching
@@ -2335,6 +2340,7 @@ class TestUnifiedDatasetFlow(unittest.TestCase):
             mock_client.return_value = mock_instance
 
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
 
             # Built-in explicit clicks + PDF renders (no automatic call on startup/navigation)
@@ -2850,6 +2856,7 @@ class TestDashboardPerformanceOptimization(unittest.TestCase):
             wraps=rg.generate_audit_report_pdf,
         ) as spy_audit_pdf:
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
             self.assertFalse(at.exception)
 
@@ -3368,6 +3375,7 @@ class TestLoggingAndErrorBoundaries(unittest.TestCase):
 
         with patch("google.genai.Client") as mock_client:
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
             self.assertFalse(at.exception)
             self.assertEqual(len(at.error), 0)
@@ -3404,6 +3412,7 @@ class TestLoggingAndErrorBoundaries(unittest.TestCase):
                     at = AppTest.from_file(
                         str(PROJECT_ROOT / "dashboard.py"), default_timeout=25
                     )
+                    self.addCleanup(attach_test_auth(at).close)
                     at.run()
                     at.sidebar.radio[0].set_value("Motor Analytics").run()
                     self.assertFalse(at.exception)
@@ -3427,6 +3436,7 @@ class TestLoggingAndErrorBoundaries(unittest.TestCase):
                     at = AppTest.from_file(
                         str(PROJECT_ROOT / "dashboard.py"), default_timeout=25
                     )
+                    self.addCleanup(attach_test_auth(at).close)
                     at.run()
                     self.assertFalse(at.exception)
                     err_texts = [e.value for e in at.error]
@@ -3450,6 +3460,7 @@ class TestLoggingAndErrorBoundaries(unittest.TestCase):
                     at = AppTest.from_file(
                         str(PROJECT_ROOT / "dashboard.py"), default_timeout=25
                     )
+                    self.addCleanup(attach_test_auth(at).close)
                     at.run()
                     at.sidebar.radio[0].set_value("Sensor Trends").run()
                     self.assertFalse(at.exception)
@@ -3466,6 +3477,7 @@ class TestLoggingAndErrorBoundaries(unittest.TestCase):
                     at = AppTest.from_file(
                         str(PROJECT_ROOT / "dashboard.py"), default_timeout=25
                     )
+                    self.addCleanup(attach_test_auth(at).close)
                     at.run()
                     self.assertFalse(at.exception)
                     err_texts = [e.value for e in at.error]
@@ -3525,6 +3537,7 @@ class TestLoggingAndErrorBoundaries(unittest.TestCase):
                     at = AppTest.from_file(
                         str(PROJECT_ROOT / "dashboard.py"), default_timeout=25
                     )
+                    self.addCleanup(attach_test_auth(at).close)
                     at.run()
                     at.sidebar.radio[0].set_value("Motor Analytics").run()
                     # PDF is strictly lazy on page render
@@ -4135,6 +4148,7 @@ class TestGeminiQuotasCooldownsAndCircuitBreaker(unittest.TestCase):
         ), patch("google.genai.Client", return_value=mock_instance) as mock_client:
             # Session A
             at_a = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at_a).close)
             at_a.run()
             self.assertEqual(mock_client.call_count, 0)
             self.assertTrue(any("0/3 used" in c.value for c in at_a.caption))
@@ -4162,6 +4176,7 @@ class TestGeminiQuotasCooldownsAndCircuitBreaker(unittest.TestCase):
 
             # Session B starts completely fresh & isolated (0/3 used, buttons enabled)
             at_b = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at_b).close)
             at_b.run()
             self.assertTrue(any("0/3 used" in c.value for c in at_b.caption))
             self.assertFalse(next(b for b in at_b.button if b.key == "fleet_ai_btn_builtin").disabled)
@@ -4445,6 +4460,7 @@ class TestGeminiUsageTelemetry(unittest.TestCase):
             clear=False,
         ), patch("google.genai.Client", return_value=mock_instance) as mock_client:
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
             self.assertEqual(mock_client.call_count, 0)
 
@@ -4613,6 +4629,7 @@ class TestAICacheAndClientLifecycle(unittest.TestCase):
             "src.gemini_explainer.get_monotonic_time", side_effect=lambda: sim_clock[0]
         ), patch("google.genai.Client", return_value=mock_instance) as mock_client:
             at = AppTest.from_file(str(PROJECT_ROOT / "dashboard.py"), default_timeout=25)
+            self.addCleanup(attach_test_auth(at).close)
             at.run()
 
             # 1. Generate built-in fleet AI entry

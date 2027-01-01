@@ -85,6 +85,40 @@ from src.motor_analysis import (
 from src.motor_statistics import calculate_motor_statistics_from_df
 from src.motor_visualization import create_motor_charts_from_df
 from src.timestamp_utils import normalize_timestamp_sequence
+from src.asset_registry import PUMP_SPEC
+from src.factory_dashboard_views import (
+    ASSET_MODE_CONNECTIVITY,
+    ASSET_MODE_FACTORY,
+    ASSET_MODE_MOTORS,
+    ASSET_MODE_OPTIONS,
+    ASSET_MODE_PUMPS,
+    ASSET_MODE_UNIFIED,
+    render_connectivity_section,
+    render_external_upload_section,
+    render_factory_overview_section,
+    render_pump_analytics_section,
+    render_pump_dataset_section,
+    render_pump_overview_section,
+    render_pump_trends_section,
+    resolve_pump_dataset_bundle,
+)
+from src.unified_dashboard_view import render_unified_telemetry_section
+from src.auth_dashboard_view import (
+    ASSET_MODE_ADMIN,
+    render_login_screen,
+    render_password_change_gate,
+    render_sidebar_session_panel,
+    render_user_management_section,
+    resolve_auth_services,
+    user_has_permission,
+    validate_current_streamlit_session,
+)
+from src.security import (
+    AuthenticationError,
+    AuthorizationError,
+    Permission,
+    authorize_live_session,
+)
 from src.report_generator import (
     DEFAULT_DATASET_LABEL,
     build_audit_report_data,
@@ -97,6 +131,7 @@ from src.report_generator import (
 # Build the dataset path relative to this dashboard.py file
 PROJECT_ROOT = Path(__file__).resolve().parent
 DATA_PATH = PROJECT_ROOT / "data" / "motor_sensor_data.csv"
+PUMP_DATA_PATH = PROJECT_ROOT / PUMP_SPEC.default_data_path
 
 DATASET_SOURCE_BUILTIN = "Built-in Sample Dataset"
 DATASET_SOURCE_UPLOADED_RAW = "Uploaded Raw Dataset"
@@ -3620,155 +3655,280 @@ def render_data_audit_section():
 
 
 # --- App Execution ---
-apply_theme_styles()
+from streamlit.runtime.scriptrunner_utils.script_run_context import get_script_run_ctx as _get_script_run_ctx
+if _get_script_run_ctx(suppress_warning=True) is not None:
+    apply_theme_styles()
 
-# A. Sidebar identity, navigation, and shared Active Analytics Dataset selector
-st.sidebar.markdown("## MACHINE INTELLIGENCE")
-st.sidebar.caption("Industrial Motor Monitoring Platform")
-st.sidebar.divider()
-
-st.sidebar.caption("NAVIGATION")
-selected_page = st.sidebar.radio(
-    "Navigation",
-    ["Overview", "Motor Analytics", "Sensor Trends", "Dataset", "Data Audit"],
-    label_visibility="collapsed",
-)
-
-workspace_state = st.session_state.get("data_audit_workspace")
-available_dataset_sources = get_available_dataset_sources(workspace_state)
-saved_dataset_source = st.session_state.get("active_dataset_source", DATASET_SOURCE_BUILTIN)
-normalized_dataset_source = _normalize_active_dataset_source(
-    saved_dataset_source, available_dataset_sources
-)
-st.session_state["active_dataset_source"] = normalized_dataset_source
-
-if st.session_state.get("active_analytics_dataset_selector") not in available_dataset_sources:
-    st.session_state["active_analytics_dataset_selector"] = normalized_dataset_source
-
-st.sidebar.divider()
-st.sidebar.caption("DATA SOURCE")
-selected_dataset_source = st.sidebar.selectbox(
-    "Active Analytics Dataset",
-    options=available_dataset_sources,
-    key="active_analytics_dataset_selector",
-)
-st.session_state["active_dataset_source"] = selected_dataset_source
-
-# Resolve unified active dataset bundle across Overview, Motor Analytics, Sensor Trends, Dataset
-bundle = resolve_active_dataset_bundle(
-    active_source=selected_dataset_source,
-    data_path=DATA_PATH,
-    workspace=workspace_state,
-)
-
-if bundle.get("error"):
-    error_type = bundle.get("error_type")
-    log_safe_event(
-        logger,
-        logging.WARNING,
-        "active_dataset_bundle_error",
-        source=selected_dataset_source,
-        error_type=error_type or "unknown",
+    # Authentication & live SQLite session gate (fail closed when DB/admin/session unavailable)
+    _auth_svc, _audit_svc, _auth_startup_error = resolve_auth_services(
+        PROJECT_ROOT / "data" / "telemetry_historian.db"
     )
-    if error_type == "missing":
-        st.sidebar.error("Dataset Status: File Missing")
-    elif error_type == "validation":
-        st.sidebar.error("Dataset Status: Validation Error")
-    elif error_type == "analytics":
-        st.sidebar.error("Dataset Status: Analytics Error")
-    else:
-        st.sidebar.error("Dataset Status: Load Error")
+    if _auth_startup_error or _auth_svc is None:
+        render_login_screen(None, _auth_startup_error)
+        st.stop()
 
-    if selected_page == "Data Audit":
-        st.warning(
-            f"Active analytics dataset unavailable ({bundle['error']}). "
-            "Data Audit remains available below."
+    _auth_ctx = validate_current_streamlit_session(_auth_svc)
+    if _auth_ctx is None:
+        render_login_screen(_auth_svc, None)
+        st.stop()
+
+    if _auth_ctx.must_change_password:
+        render_password_change_gate(_auth_svc, _auth_ctx)
+        st.stop()
+
+    # A. Sidebar identity, navigation, and shared Active Analytics Dataset selector
+    st.sidebar.markdown("## MACHINE INTELLIGENCE")
+    st.sidebar.caption("Industrial AI Factory Intelligence Platform")
+    st.sidebar.divider()
+    render_sidebar_session_panel(_auth_svc, _auth_ctx)
+
+    _allowed_asset_modes = list(ASSET_MODE_OPTIONS)
+    if user_has_permission(_auth_ctx, Permission.MANAGE_USERS):
+        _allowed_asset_modes.append(ASSET_MODE_ADMIN)
+
+    active_asset_mode = st.session_state.get("active_asset_mode", ASSET_MODE_MOTORS)
+    if active_asset_mode not in _allowed_asset_modes:
+        active_asset_mode = ASSET_MODE_MOTORS
+        st.session_state["active_asset_mode"] = active_asset_mode
+
+    if active_asset_mode == ASSET_MODE_MOTORS:
+        _nav_options = ["Overview", "Motor Analytics", "Sensor Trends", "Dataset", "Data Audit", "External CSV Upload"]
+    elif active_asset_mode == ASSET_MODE_PUMPS:
+        _nav_options = ["Pump Overview", "Pump Analytics", "Pump Trends", "Pump Dataset", "External CSV Upload"]
+    elif active_asset_mode == ASSET_MODE_CONNECTIVITY:
+        _nav_options = ["Industrial Connectivity"]
+    elif active_asset_mode == ASSET_MODE_UNIFIED:
+        _nav_options = ["Unified Telemetry"]
+    elif active_asset_mode == ASSET_MODE_ADMIN:
+        _nav_options = ["User Administration"]
+    else:
+        _nav_options = ["Factory Overview"]
+
+    st.sidebar.caption("NAVIGATION")
+    selected_page = st.sidebar.radio(
+        "Navigation",
+        _nav_options,
+        label_visibility="collapsed",
+    )
+
+    workspace_state = st.session_state.get("data_audit_workspace")
+    available_dataset_sources = get_available_dataset_sources(workspace_state)
+    saved_dataset_source = st.session_state.get("active_dataset_source", DATASET_SOURCE_BUILTIN)
+    normalized_dataset_source = _normalize_active_dataset_source(
+        saved_dataset_source, available_dataset_sources
+    )
+    st.session_state["active_dataset_source"] = normalized_dataset_source
+
+    if st.session_state.get("active_analytics_dataset_selector") not in available_dataset_sources:
+        st.session_state["active_analytics_dataset_selector"] = normalized_dataset_source
+
+    st.sidebar.divider()
+    st.sidebar.caption("DATA SOURCE")
+    selected_dataset_source = st.sidebar.selectbox(
+        "Active Analytics Dataset",
+        options=available_dataset_sources,
+        key="active_analytics_dataset_selector",
+    )
+    st.session_state["active_dataset_source"] = selected_dataset_source
+
+    st.sidebar.divider()
+    st.sidebar.caption("ASSET PLATFORM")
+    selected_asset_mode = st.sidebar.selectbox(
+        "Asset Mode",
+        options=_allowed_asset_modes,
+        key="active_asset_mode",
+    )
+
+    # Resolve unified active dataset bundle across Overview, Motor Analytics, Sensor Trends, Dataset
+    bundle = resolve_active_dataset_bundle(
+        active_source=selected_dataset_source,
+        data_path=DATA_PATH,
+        workspace=workspace_state,
+    )
+
+    if bundle.get("error"):
+        error_type = bundle.get("error_type")
+        log_safe_event(
+            logger,
+            logging.WARNING,
+            "active_dataset_bundle_error",
+            source=selected_dataset_source,
+            error_type=error_type or "unknown",
         )
-        try:
-            render_data_audit_section()
-        except Exception as exc:
-            log_safe_event(
-                logger,
-                logging.ERROR,
-                "dashboard_page_render_failed",
-                page="Data Audit",
-                source=selected_dataset_source,
-                exc_type=type(exc).__name__,
+        if error_type == "missing":
+            st.sidebar.error("Dataset Status: File Missing")
+        elif error_type == "validation":
+            st.sidebar.error("Dataset Status: Validation Error")
+        elif error_type == "analytics":
+            st.sidebar.error("Dataset Status: Analytics Error")
+        else:
+            st.sidebar.error("Dataset Status: Load Error")
+
+        if selected_page == "Data Audit":
+            st.warning(
+                f"Active analytics dataset unavailable ({bundle['error']}). "
+                "Data Audit remains available below."
             )
-            st.error("Unable to render Data Audit workspace. Please refresh or re-upload a valid CSV.")
-        st.stop()
+            try:
+                render_data_audit_section()
+            except Exception as exc:
+                log_safe_event(
+                    logger,
+                    logging.ERROR,
+                    "dashboard_page_render_failed",
+                    page="Data Audit",
+                    source=selected_dataset_source,
+                    exc_type=type(exc).__name__,
+                )
+                st.error("Unable to render Data Audit workspace. Please refresh or re-upload a valid CSV.")
+            st.stop()
+        else:
+            st.error(bundle["error"])
+            st.stop()
+
+    # Clear stale motor selections cleanly whenever switching active datasets
+    active_motor_ids = bundle["motor_ids"]
+    if active_motor_ids:
+        if st.session_state.get("analytics_motor") not in active_motor_ids:
+            st.session_state["analytics_motor"] = active_motor_ids[0]
+        if st.session_state.get("trend_motor") not in active_motor_ids:
+            st.session_state["trend_motor"] = active_motor_ids[0]
     else:
-        st.error(bundle["error"])
-        st.stop()
+        st.session_state.pop("analytics_motor", None)
+        st.session_state.pop("trend_motor", None)
 
-# Clear stale motor selections cleanly whenever switching active datasets
-active_motor_ids = bundle["motor_ids"]
-if active_motor_ids:
-    if st.session_state.get("analytics_motor") not in active_motor_ids:
-        st.session_state["analytics_motor"] = active_motor_ids[0]
-    if st.session_state.get("trend_motor") not in active_motor_ids:
-        st.session_state["trend_motor"] = active_motor_ids[0]
-else:
-    st.session_state.pop("analytics_motor", None)
-    st.session_state.pop("trend_motor", None)
-
-fleet_quality = bundle["quality_results"]
-st.sidebar.divider()
-st.sidebar.caption("ACTIVE DATASET STATUS")
-if bundle["source_df"].empty:
-    st.sidebar.warning("Dataset Status: Empty")
-else:
-    st.sidebar.badge(bundle["provenance_badge"], color=bundle["provenance_color"])
-avg_score = fleet_quality.get("fleet_average_score", "N/A") if isinstance(fleet_quality, dict) else "N/A"
-st.sidebar.caption(
-    f"File: {bundle['dataset_name']}\n\n"
-    f"{len(bundle['source_df']):,} records · {len(active_motor_ids)} motors · Quality {avg_score}/100"
-)
-
-# B. Top Header
-_PAGE_SUBTITLES = {
-    "Overview": "Fleet Health Summary, Priority Triage & Executive Export",
-    "Motor Analytics": "Motor-Level Telemetry Envelope, On-Demand AI & Anomaly History",
-    "Sensor Trends": "Interactive Fleet & Single-Motor Sensor Comparison",
-    "Dataset": "Active Dataset Schema Coverage, Quality Matrix & Raw Records",
-    "Data Audit": "Isolated CSV Quality Inspection & Human-Approved Recovery",
-}
-header_left, header_right = st.columns([3, 1])
-with header_left:
-    st.title("Machine Health Intelligence")
-    st.caption(f"Industrial Motor Monitoring Platform · {_PAGE_SUBTITLES.get(selected_page, '')}")
-with header_right:
-    if selected_page == "Data Audit":
-        st.badge("Isolated Audit Workspace", color="gray")
-        st.caption(f"Analytics view: {bundle['dataset_label']}")
+    fleet_quality = bundle["quality_results"]
+    st.sidebar.divider()
+    st.sidebar.caption("ACTIVE DATASET STATUS")
+    if bundle["source_df"].empty:
+        st.sidebar.warning("Dataset Status: Empty")
     else:
-        st.badge(bundle["provenance_badge"], color=bundle["provenance_color"])
-        st.caption(f"View: {selected_page} · Latest: {bundle['latest_ts']}")
-
-st.divider()
-
-# Render the active navigation view inside a top-level error boundary
-try:
-    if selected_page == "Overview":
-        render_overview_section(bundle)
-    elif selected_page == "Motor Analytics":
-        render_motor_analytics_section(bundle)
-    elif selected_page == "Sensor Trends":
-        render_sensor_trends_section(bundle)
-    elif selected_page == "Dataset":
-        render_dataset_section(bundle)
-    elif selected_page == "Data Audit":
-        render_data_audit_section()
-except Exception as exc:
-    log_safe_event(
-        logger,
-        logging.ERROR,
-        "dashboard_page_render_failed",
-        page=selected_page,
-        source=selected_dataset_source,
-        exc_type=type(exc).__name__,
+        st.sidebar.badge(bundle["provenance_badge"], color=bundle["provenance_color"])
+    avg_score = fleet_quality.get("fleet_average_score", "N/A") if isinstance(fleet_quality, dict) else "N/A"
+    st.sidebar.caption(
+        f"File: {bundle['dataset_name']}\n\n"
+        f"{len(bundle['source_df']):,} records · {len(active_motor_ids)} motors · Quality {avg_score}/100"
     )
-    st.error(
-        f"An unexpected error occurred while rendering the {selected_page} page. "
-        "No healthy status is assumed; please inspect Data Audit or switch pages."
+
+    # B. Top Header
+    _PAGE_SUBTITLES = {
+        "Overview": "Fleet Health Summary, Priority Triage & Executive Export",
+        "Motor Analytics": "Motor-Level Telemetry Envelope, On-Demand AI & Anomaly History",
+        "Sensor Trends": "Interactive Fleet & Single-Motor Sensor Comparison",
+        "Dataset": "Active Dataset Schema Coverage, Quality Matrix & Raw Records",
+        "Data Audit": "Isolated CSV Quality Inspection & Human-Approved Recovery",
+        "External CSV Upload": "Non-Destructive External CSV Schema, Unit & Quality Gate",
+    }
+    header_left, header_right = st.columns([3, 1])
+    with header_left:
+        st.title("Machine Health Intelligence")
+        st.caption(f"Industrial Motor Monitoring Platform · {_PAGE_SUBTITLES.get(selected_page, '')}")
+    with header_right:
+        if selected_page == "Data Audit":
+            st.badge("Isolated Audit Workspace", color="gray")
+            st.caption(f"Analytics view: {bundle['dataset_label']}")
+        else:
+            st.badge(bundle["provenance_badge"], color=bundle["provenance_color"])
+            st.caption(f"View: {selected_page} · Latest: {bundle['latest_ts']}")
+
+    st.divider()
+
+    # Resolve pump bundle independently when in Pump or Factory mode (no motor cache collision)
+    _approved_ext_pump = st.session_state.get("external_approved_pump_bundle")
+    pump_bundle = (
+        _approved_ext_pump
+        if (
+            selected_asset_mode in (ASSET_MODE_PUMPS, ASSET_MODE_FACTORY)
+            and isinstance(_approved_ext_pump, dict)
+            and not _approved_ext_pump.get("error")
+        )
+        else (
+            resolve_pump_dataset_bundle(PUMP_DATA_PATH)
+            if selected_asset_mode in (ASSET_MODE_PUMPS, ASSET_MODE_FACTORY)
+            else None
+        )
     )
+
+
+    def _factory_motor_decision_lookup(mid, ma):
+        hist = bundle.get("motor_histories", {}).get(mid, {})
+        pers = bundle.get("motor_persistence", {}).get(mid, {})
+        prio = _find_motor_priority_info(bundle.get("priority_queue"), mid)
+        return _build_motor_decision_for_detail(ma, hist, None, pers, {}, prio)
+
+
+    # Render the active navigation view inside a top-level error boundary
+    try:
+        if selected_asset_mode == ASSET_MODE_ADMIN or selected_page == "User Administration":
+            try:
+                _live_admin_ctx = authorize_live_session(
+                    _auth_svc,
+                    st.session_state.get("auth_session_secret"),
+                    Permission.MANAGE_USERS,
+                    audit_service=_audit_svc,
+                    resource_type="dashboard_view",
+                    resource_id=ASSET_MODE_ADMIN,
+                )
+                render_user_management_section(_auth_svc, _audit_svc, _live_admin_ctx)
+            except (AuthenticationError, AuthorizationError) as exc:
+                st.error(f"Access denied: {exc}")
+        elif selected_asset_mode == ASSET_MODE_CONNECTIVITY or selected_page == "Industrial Connectivity":
+            render_connectivity_section()
+        elif selected_asset_mode == ASSET_MODE_UNIFIED or selected_page == "Unified Telemetry":
+            render_unified_telemetry_section(
+                motor_data_path=DATA_PATH,
+                pump_data_path=PUMP_DATA_PATH,
+                auth_context=_auth_ctx,
+            )
+        elif selected_asset_mode == ASSET_MODE_FACTORY or selected_page == "Factory Overview":
+            _ext_motor_bundle = st.session_state.get("external_approved_motor_bundle")
+            if isinstance(_ext_motor_bundle, dict) and not _ext_motor_bundle.get("error"):
+                render_factory_overview_section(
+                    _ext_motor_bundle,
+                    pump_bundle,
+                    motor_decision_builder=lambda mid, ma: ma.get("maintenance_decision"),
+                )
+            else:
+                render_factory_overview_section(
+                    bundle,
+                    pump_bundle,
+                    motor_decision_builder=_factory_motor_decision_lookup,
+                )
+        elif selected_asset_mode == ASSET_MODE_PUMPS:
+            if selected_page == "Pump Overview":
+                render_pump_overview_section(pump_bundle)
+            elif selected_page == "Pump Analytics":
+                render_pump_analytics_section(pump_bundle)
+            elif selected_page == "Pump Trends":
+                render_pump_trends_section(pump_bundle)
+            elif selected_page == "Pump Dataset":
+                render_pump_dataset_section(pump_bundle)
+            elif selected_page == "External CSV Upload":
+                render_external_upload_section(default_asset_type="pump")
+            else:
+                render_pump_overview_section(pump_bundle)
+        elif selected_page == "Overview":
+            render_overview_section(bundle)
+        elif selected_page == "Motor Analytics":
+            render_motor_analytics_section(bundle)
+        elif selected_page == "Sensor Trends":
+            render_sensor_trends_section(bundle)
+        elif selected_page == "Dataset":
+            render_dataset_section(bundle)
+        elif selected_page == "Data Audit":
+            render_data_audit_section()
+        elif selected_page == "External CSV Upload":
+            render_external_upload_section(default_asset_type="motor")
+    except Exception as exc:
+        log_safe_event(
+            logger,
+            logging.ERROR,
+            "dashboard_page_render_failed",
+            page=selected_page,
+            source=selected_dataset_source,
+            exc_type=type(exc).__name__,
+        )
+        st.error(
+            f"An unexpected error occurred while rendering the {selected_page} page. "
+            "No healthy status is assumed; please inspect Data Audit or switch pages."
+        )
