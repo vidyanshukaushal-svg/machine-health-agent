@@ -46,15 +46,7 @@ jobs:
         run: python -m pip check
 
       - name: Run full test suite
-        # Temporarily exclude these 4 dashboard-dependent test files because their
-        # UI/dashboard dependencies (src/factory_dashboard_views.py, dashboard.py updates)
-        # are not yet published on main. Restore them when the dashboard integration is published.
-        run: >-
-          python -m pytest -q
-          --ignore=tests/test_config_and_migration_3d1a.py
-          --ignore=tests/test_historian_phase3b.py
-          --ignore=tests/test_ingestion_pipeline_3d1c.py
-          --ignore=tests/test_security_phase3c.py
+        run: python -m pytest -q
 
   postgres-integration:
     name: PostgreSQL Integration (Python 3.13)
