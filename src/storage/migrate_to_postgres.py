@@ -966,31 +966,68 @@ def _verify_audit_continuity(
     }
 
 
-def _verify_identity_sequences(pg_conn: Any) -> dict[str, dict[str, int | bool]]:
-    seq_report: dict[str, dict[str, int | bool]] = {}
+def _quote_pg_ident(identifier: str) -> str:
+    """Safely double-quote a PostgreSQL identifier after validating it."""
+    if not isinstance(identifier, str) or not identifier or "\x00" in identifier:
+        raise StorageIntegrityError(f"Invalid PostgreSQL identifier: {identifier!r}")
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+def _verify_identity_sequences(pg_conn: Any) -> dict[str, dict[str, int | bool | str]]:
+    seq_report: dict[str, dict[str, int | bool | str]] = {}
     for table, id_col in IDENTITY_SEQUENCE_COLUMNS:
         max_row = pg_conn.execute(
             f"SELECT COALESCE(MAX({id_col}), 0) AS max_id, COUNT(*) AS cnt FROM {table}"
         ).fetchone()
         max_id = int(max_row["max_id"] if isinstance(max_row, dict) else max_row[0])
         cnt = int(max_row["cnt"] if isinstance(max_row, dict) else max_row[1])
-        seq_row = pg_conn.execute(
-            "SELECT last_value, is_called FROM pg_sequences "
-            "WHERE (schemaname || '.' || sequencename) = pg_get_serial_sequence(%s, %s) "
-            "OR sequencename = pg_get_serial_sequence(%s, %s)",
-            (table, id_col, table, id_col),
+
+        meta_row = pg_conn.execute(
+            "SELECT n.nspname AS schema_name, c.relname AS seq_name "
+            "FROM pg_catalog.pg_class c "
+            "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE c.oid = to_regclass(pg_get_serial_sequence(%s, %s)) AND c.relkind = 'S'",
+            (table, id_col),
         ).fetchone()
-        if seq_row is None:
+        if meta_row is None:
             raise StorageIntegrityError(f"Missing PostgreSQL identity sequence for {table}.{id_col}.")
+
+        schema_name = str(meta_row["schema_name"] if isinstance(meta_row, dict) else meta_row[0])
+        seq_name = str(meta_row["seq_name"] if isinstance(meta_row, dict) else meta_row[1])
+        qualified_seq = f"{_quote_pg_ident(schema_name)}.{_quote_pg_ident(seq_name)}"
+
+        try:
+            seq_row = pg_conn.execute(
+                f"SELECT last_value, is_called FROM {qualified_seq}"
+            ).fetchone()
+        except StorageIntegrityError:
+            raise
+        except Exception as exc:
+            raise StorageIntegrityError(
+                f"Inaccessible PostgreSQL identity sequence {schema_name}.{seq_name} "
+                f"for {table}.{id_col}: {exc}"
+            ) from exc
+
+        if seq_row is None:
+            raise StorageIntegrityError(
+                f"Unreadable PostgreSQL identity sequence {schema_name}.{seq_name} for {table}.{id_col}."
+            )
         last_val = seq_row["last_value"] if isinstance(seq_row, dict) else seq_row[0]
-        is_called = bool(seq_row["is_called"] if isinstance(seq_row, dict) else seq_row[1])
-        eff_last = int(last_val) if last_val is not None else 0
+        is_called_raw = seq_row["is_called"] if isinstance(seq_row, dict) else seq_row[1]
+        if last_val is None or is_called_raw is None:
+            raise StorageIntegrityError(
+                f"Unexpected NULL state in PostgreSQL identity sequence {schema_name}.{seq_name} "
+                f"for {table}.{id_col}."
+            )
+        eff_last = int(last_val)
+        is_called = bool(is_called_raw)
         if cnt > 0 and (eff_last < max_id or not is_called):
             raise StorageIntegrityError(
                 f"PostgreSQL identity sequence for {table}.{id_col} is not synchronized: "
                 f"last_value={eff_last}, is_called={is_called}, max_id={max_id}."
             )
         seq_report[f"{table}.{id_col}"] = {
+            "sequence": f"{schema_name}.{seq_name}",
             "max_id": max_id,
             "last_value": eff_last,
             "is_called": is_called,

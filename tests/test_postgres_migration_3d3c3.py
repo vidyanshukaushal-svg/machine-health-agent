@@ -49,6 +49,8 @@ from src.storage.migrate_to_postgres import (
     MIGRATION_TABLE_ORDER,
     TABLE_SPECS,
     _normalize_site_distribution,
+    _quote_pg_ident,
+    _verify_identity_sequences,
     _verify_site_distributions,
     convert_sqlite_row_for_postgres,
     main as migrate_main,
@@ -751,6 +753,102 @@ class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
                     _verify_site_distributions(sq_conn, _MismatchPgConn(placeholder_null))
             finally:
                 sq_conn.close()
+
+    def test_postgres16_sequence_verification_read_only_and_failures(self):
+        class _SeqFakePgConn(_FakePgConnection):
+            def __init__(
+                self,
+                *,
+                max_counts: dict[str, tuple[int, int]],
+                seq_meta: dict[tuple[str, str], tuple[str, str] | None],
+                seq_states: dict[str, tuple[int, bool] | Exception],
+            ) -> None:
+                super().__init__(schema_version=1)
+                self.max_counts = max_counts
+                self.seq_meta = seq_meta
+                self.seq_states = seq_states
+
+            def execute(self, sql: str, params=None):
+                norm = " ".join(sql.split())
+                self.executed.append((norm, params))
+                if norm.startswith("SELECT COALESCE(MAX("):
+                    tbl = norm.rsplit(" FROM ", 1)[1].strip()
+                    max_id, cnt = self.max_counts[tbl]
+                    return _FakePgCursor(self, [{"max_id": max_id, "cnt": cnt}])
+                if "FROM pg_catalog.pg_class" in norm:
+                    key = (str(params[0]), str(params[1]))
+                    meta = self.seq_meta.get(key)
+                    if meta is None:
+                        return _FakePgCursor(self, [])
+                    return _FakePgCursor(self, [{"schema_name": meta[0], "seq_name": meta[1]}])
+                if norm.startswith("SELECT last_value, is_called FROM "):
+                    ident = norm.removeprefix("SELECT last_value, is_called FROM ").strip()
+                    state = self.seq_states[ident]
+                    if isinstance(state, Exception):
+                        raise state
+                    return _FakePgCursor(self, [{"last_value": state[0], "is_called": state[1]}])
+                return super().execute(sql, params)
+
+        base_counts = {
+            "telemetry_records": (10, 3),
+            "duplicate_arrivals": (4, 1),
+            "approval_tokens": (2, 1),
+            "analysis_results": (0, 0),  # empty table case
+            "audit_events": (12, 12),
+        }
+        base_meta = {
+            ("telemetry_records", "id"): ("public", "telemetry_records_id_seq"),
+            ("duplicate_arrivals", "id"): ("public", "duplicate_arrivals_id_seq"),
+            ("approval_tokens", "token_id"): ("custom_schema", 'approval"tokens_seq'),
+            ("analysis_results", "result_id"): ("public", "analysis_results_result_id_seq"),
+            ("audit_events", "seq_id"): ("public", "audit_events_seq_id_seq"),
+        }
+        base_states: dict[str, tuple[int, bool] | Exception] = {
+            '"public"."telemetry_records_id_seq"': (10, True),
+            '"public"."duplicate_arrivals_id_seq"': (4, True),
+            '"custom_schema"."approval""tokens_seq"': (2, True),
+            '"public"."analysis_results_result_id_seq"': (1, False),
+            '"public"."audit_events_seq_id_seq"': (12, True),
+        }
+
+        # 1. Valid PG16-compatible check across all 5 sequences, custom schema, and empty table
+        pg_ok = _SeqFakePgConn(max_counts=base_counts, seq_meta=base_meta, seq_states=base_states)
+        report = _verify_identity_sequences(pg_ok)
+        self.assertEqual(set(report.keys()), {f"{t}.{c}" for t, c in IDENTITY_SEQUENCE_COLUMNS})
+        self.assertEqual(report["approval_tokens.token_id"]["sequence"], 'custom_schema.approval"tokens_seq')
+        self.assertEqual(report["analysis_results.result_id"]["is_called"], False)
+        self.assertEqual(_quote_pg_ident('approval"tokens_seq'), '"approval""tokens_seq"')
+
+        # Confirm strictly read-only: never queries pg_sequences.is_called and never mutates sequences
+        all_sql = "\n".join(sql for sql, _ in pg_ok.executed)
+        self.assertNotIn("pg_sequences", all_sql)
+        self.assertNotIn("nextval", all_sql.lower())
+        self.assertNotIn("setval", all_sql.lower())
+        self.assertNotIn("alter sequence", all_sql.lower())
+
+        # 2. Genuine sequence mismatch: last_value < max_id
+        bad_last = dict(base_states)
+        bad_last['"public"."audit_events_seq_id_seq"'] = (11, True)
+        with self.assertRaises(StorageIntegrityError):
+            _verify_identity_sequences(_SeqFakePgConn(max_counts=base_counts, seq_meta=base_meta, seq_states=bad_last))
+
+        # 3. Genuine sequence mismatch: is_called is False on non-empty table
+        bad_called = dict(base_states)
+        bad_called['"public"."telemetry_records_id_seq"'] = (10, False)
+        with self.assertRaises(StorageIntegrityError):
+            _verify_identity_sequences(_SeqFakePgConn(max_counts=base_counts, seq_meta=base_meta, seq_states=bad_called))
+
+        # 4. Missing sequence metadata
+        missing_meta = dict(base_meta)
+        missing_meta[("audit_events", "seq_id")] = None
+        with self.assertRaises(StorageIntegrityError):
+            _verify_identity_sequences(_SeqFakePgConn(max_counts=base_counts, seq_meta=missing_meta, seq_states=base_states))
+
+        # 5. Inaccessible sequence relation (e.g. insufficient_privilege)
+        inaccessible = dict(base_states)
+        inaccessible['"public"."duplicate_arrivals_id_seq"'] = PermissionError("permission denied for sequence")
+        with self.assertRaises(StorageIntegrityError):
+            _verify_identity_sequences(_SeqFakePgConn(max_counts=base_counts, seq_meta=base_meta, seq_states=inaccessible))
 
 
 @unittest.skipUnless(
