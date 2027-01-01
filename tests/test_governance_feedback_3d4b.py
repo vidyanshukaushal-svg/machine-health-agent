@@ -746,7 +746,7 @@ class TestGovernanceFeedbackPostgresIntegration(unittest.TestCase):
         pg_repo = PostgresTelemetryRepository(dsn=_PG_TEST_DSN)
         pg_repo.initialize()
         try:
-            self.assertEqual(POSTGRES_SCHEMA_VERSION, 2)
+            self.assertEqual(POSTGRES_SCHEMA_VERSION, 3)
             self.assertIsInstance(pg_repo, GovernanceRepository)
             fx = _seed_analysis_fixture(pg_repo)
             fb = pg_repo.submit_maintenance_feedback(
