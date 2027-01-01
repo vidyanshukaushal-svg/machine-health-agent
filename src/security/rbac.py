@@ -39,6 +39,9 @@ class Permission(str, Enum):
     SUBMIT_FEEDBACK = "submit_feedback"
     REVIEW_FEEDBACK = "review_feedback"
     VIEW_GOVERNANCE = "view_governance"
+    MANAGE_DATASETS = "manage_datasets"
+    FREEZE_DATASET = "freeze_dataset"
+    ARCHIVE_DATASET = "archive_dataset"
 
 
 _VIEWER_PERMS = frozenset(
@@ -57,6 +60,7 @@ _OPERATOR_PERMS = _VIEWER_PERMS | frozenset(
         Permission.RUN_APPROVED_ANALYSIS,
         Permission.APPROVE_SOURCE_POLICY,
         Permission.SUBMIT_FEEDBACK,
+        Permission.MANAGE_DATASETS,
     }
 )
 
@@ -70,6 +74,8 @@ _ADMINISTRATOR_PERMS = _OPERATOR_PERMS | frozenset(
         Permission.MANAGE_BACKUP_RESTORE,
         Permission.MANAGE_SITES,
         Permission.REVIEW_FEEDBACK,
+        Permission.FREEZE_DATASET,
+        Permission.ARCHIVE_DATASET,
     }
 )
 

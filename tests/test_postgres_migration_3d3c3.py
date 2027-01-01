@@ -462,7 +462,7 @@ def _populate_rich_sqlite_v4(db_path: Path) -> dict[str, object]:
 
 class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
     def test_table_inventory_and_parent_before_child_order(self):
-        self.assertEqual(len(MIGRATION_TABLE_ORDER), 16)
+        self.assertEqual(len(MIGRATION_TABLE_ORDER), 19)
         self.assertEqual(set(TABLE_SPECS.keys()), set(MIGRATION_TABLE_ORDER))
         idx = {name: i for i, name in enumerate(MIGRATION_TABLE_ORDER)}
         self.assertLess(idx["sites"], idx["user_site_access"])
@@ -475,6 +475,12 @@ class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
         self.assertLess(idx["approval_tokens"], idx["analysis_results"])
         self.assertLess(idx["analysis_results"], idx["maintenance_feedback"])
         self.assertLess(idx["maintenance_feedback"], idx["feedback_reviews"])
+        self.assertLess(idx["sites"], idx["dataset_versions"])
+        self.assertLess(idx["users"], idx["dataset_versions"])
+        self.assertLess(idx["dataset_versions"], idx["dataset_telemetry_links"])
+        self.assertLess(idx["telemetry_records"], idx["dataset_telemetry_links"])
+        self.assertLess(idx["dataset_versions"], idx["dataset_snapshot_links"])
+        self.assertLess(idx["analysis_snapshots"], idx["dataset_snapshot_links"])
         self.assertEqual(
             set(IDENTITY_SEQUENCE_COLUMNS),
             {

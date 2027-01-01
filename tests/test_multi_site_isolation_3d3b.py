@@ -258,7 +258,7 @@ class TestStage3D3BMultiSiteIsolation(unittest.TestCase):
             repo = SQLiteTelemetryRepository(db_path)
             repo.initialize()
             try:
-                self.assertEqual(CURRENT_SCHEMA_VERSION, 5)
+                self.assertEqual(CURRENT_SCHEMA_VERSION, 6)
                 self.assertIsNotNone(repo.last_migration_backup_path)
                 bak_info = inspect_database_file(Path(repo.last_migration_backup_path))
                 self.assertTrue(bak_info.integrity_ok)

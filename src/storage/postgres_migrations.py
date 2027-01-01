@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Any
 
-POSTGRES_SCHEMA_VERSION = 2
+POSTGRES_SCHEMA_VERSION = 3
 
 _PG_V1_DDL: tuple[str, ...] = (
     """
@@ -419,6 +419,167 @@ _PG_V2_DDL: tuple[str, ...] = (
 )
 
 
+_PG_V3_DDL: tuple[str, ...] = (
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_telemetry_site_asset_id
+    ON telemetry_records (site_id, asset_type, asset_id, id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS dataset_versions (
+        dataset_id TEXT PRIMARY KEY,
+        site_id TEXT NOT NULL DEFAULT 'default' REFERENCES sites(site_id) ON DELETE RESTRICT,
+        dataset_name TEXT NOT NULL,
+        version_tag TEXT NOT NULL,
+        asset_type TEXT NOT NULL,
+        asset_id TEXT,
+        window_start_utc TIMESTAMPTZ,
+        window_end_utc TIMESTAMPTZ,
+        status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'FROZEN', 'ARCHIVED')),
+        fingerprint_version TEXT NOT NULL DEFAULT 'DF.v1',
+        content_sha256 TEXT,
+        row_count INTEGER NOT NULL DEFAULT 0,
+        inclusion_criteria_json JSONB NOT NULL,
+        metadata_json JSONB NOT NULL,
+        created_by_user_id TEXT NOT NULL,
+        created_by_username TEXT NOT NULL,
+        created_at_utc TIMESTAMPTZ NOT NULL,
+        frozen_at_utc TIMESTAMPTZ,
+        archived_at_utc TIMESTAMPTZ,
+        UNIQUE (site_id, dataset_name, version_tag),
+        UNIQUE (site_id, dataset_id),
+        UNIQUE (site_id, asset_type, dataset_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_dataset_versions_site_asset
+    ON dataset_versions (site_id, asset_type, asset_id, created_at_utc)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS dataset_telemetry_links (
+        site_id TEXT NOT NULL DEFAULT 'default',
+        dataset_id TEXT NOT NULL,
+        asset_type TEXT NOT NULL,
+        asset_id TEXT NOT NULL,
+        telemetry_record_id BIGINT NOT NULL,
+        PRIMARY KEY (dataset_id, telemetry_record_id),
+        FOREIGN KEY (site_id, asset_type, dataset_id)
+            REFERENCES dataset_versions(site_id, asset_type, dataset_id)
+            ON DELETE RESTRICT,
+        FOREIGN KEY (site_id, asset_type, asset_id, telemetry_record_id)
+            REFERENCES telemetry_records(site_id, asset_type, asset_id, id)
+            ON DELETE RESTRICT
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_dataset_telemetry_links_rec
+    ON dataset_telemetry_links (site_id, telemetry_record_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS dataset_snapshot_links (
+        site_id TEXT NOT NULL DEFAULT 'default',
+        dataset_id TEXT NOT NULL,
+        snapshot_hash TEXT NOT NULL,
+        PRIMARY KEY (dataset_id, snapshot_hash),
+        FOREIGN KEY (site_id, dataset_id)
+            REFERENCES dataset_versions(site_id, dataset_id)
+            ON DELETE RESTRICT,
+        FOREIGN KEY (site_id, snapshot_hash)
+            REFERENCES analysis_snapshots(site_id, snapshot_hash)
+            ON DELETE RESTRICT
+    )
+    """,
+    """
+    CREATE OR REPLACE FUNCTION mhi_dataset_versions_guard()
+    RETURNS TRIGGER AS $$
+    BEGIN
+        IF TG_OP = 'DELETE' THEN
+            IF OLD.status IN ('FROZEN', 'ARCHIVED') THEN
+                RAISE EXCEPTION 'frozen or archived dataset_versions cannot be deleted';
+            END IF;
+            RETURN OLD;
+        END IF;
+        IF (OLD.status = 'FROZEN' AND NEW.status = 'DRAFT')
+           OR (OLD.status = 'ARCHIVED' AND NEW.status <> 'ARCHIVED') THEN
+            RAISE EXCEPTION 'invalid dataset_versions lifecycle transition';
+        END IF;
+        IF OLD.status IN ('FROZEN', 'ARCHIVED') THEN
+            IF NEW.dataset_id IS DISTINCT FROM OLD.dataset_id
+               OR NEW.site_id IS DISTINCT FROM OLD.site_id
+               OR NEW.dataset_name IS DISTINCT FROM OLD.dataset_name
+               OR NEW.version_tag IS DISTINCT FROM OLD.version_tag
+               OR NEW.asset_type IS DISTINCT FROM OLD.asset_type
+               OR NEW.asset_id IS DISTINCT FROM OLD.asset_id
+               OR NEW.window_start_utc IS DISTINCT FROM OLD.window_start_utc
+               OR NEW.window_end_utc IS DISTINCT FROM OLD.window_end_utc
+               OR NEW.fingerprint_version IS DISTINCT FROM OLD.fingerprint_version
+               OR NEW.content_sha256 IS DISTINCT FROM OLD.content_sha256
+               OR NEW.row_count IS DISTINCT FROM OLD.row_count
+               OR NEW.inclusion_criteria_json IS DISTINCT FROM OLD.inclusion_criteria_json
+               OR NEW.metadata_json IS DISTINCT FROM OLD.metadata_json
+               OR NEW.created_by_user_id IS DISTINCT FROM OLD.created_by_user_id
+               OR NEW.created_by_username IS DISTINCT FROM OLD.created_by_username
+               OR NEW.created_at_utc IS DISTINCT FROM OLD.created_at_utc
+               OR NEW.frozen_at_utc IS DISTINCT FROM OLD.frozen_at_utc THEN
+                RAISE EXCEPTION 'frozen or archived dataset_versions metadata is immutable';
+            END IF;
+        END IF;
+        RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql
+    """,
+    """
+    DROP TRIGGER IF EXISTS trg_dataset_versions_guard ON dataset_versions
+    """,
+    """
+    CREATE TRIGGER trg_dataset_versions_guard
+    BEFORE UPDATE OR DELETE ON dataset_versions
+    FOR EACH ROW EXECUTE FUNCTION mhi_dataset_versions_guard()
+    """,
+    """
+    CREATE OR REPLACE FUNCTION mhi_dataset_links_guard()
+    RETURNS TRIGGER AS $$
+    DECLARE
+        parent_status TEXT;
+        parent_asset_id TEXT;
+        target_ds_id TEXT;
+    BEGIN
+        target_ds_id := CASE WHEN TG_OP = 'DELETE' THEN OLD.dataset_id ELSE NEW.dataset_id END;
+        SELECT status, asset_id INTO parent_status, parent_asset_id
+        FROM dataset_versions WHERE dataset_id = target_ds_id;
+        IF parent_status IS NULL OR parent_status <> 'DRAFT' THEN
+            RAISE EXCEPTION 'cannot modify membership of non-DRAFT dataset_version';
+        END IF;
+        IF TG_OP = 'INSERT' AND TG_TABLE_NAME = 'dataset_telemetry_links' THEN
+            IF parent_asset_id IS NOT NULL AND parent_asset_id <> NEW.asset_id THEN
+                RAISE EXCEPTION 'telemetry asset_id does not match single-asset dataset_version';
+            END IF;
+        END IF;
+        IF TG_OP = 'DELETE' THEN
+            RETURN OLD;
+        END IF;
+        RETURN NEW;
+    END;
+    $$ LANGUAGE plpgsql
+    """,
+    """
+    DROP TRIGGER IF EXISTS trg_dataset_telemetry_links_guard ON dataset_telemetry_links
+    """,
+    """
+    CREATE TRIGGER trg_dataset_telemetry_links_guard
+    BEFORE INSERT OR UPDATE OR DELETE ON dataset_telemetry_links
+    FOR EACH ROW EXECUTE FUNCTION mhi_dataset_links_guard()
+    """,
+    """
+    DROP TRIGGER IF EXISTS trg_dataset_snapshot_links_guard ON dataset_snapshot_links
+    """,
+    """
+    CREATE TRIGGER trg_dataset_snapshot_links_guard
+    BEFORE INSERT OR UPDATE OR DELETE ON dataset_snapshot_links
+    FOR EACH ROW EXECUTE FUNCTION mhi_dataset_links_guard()
+    """,
+)
+
+
 def get_postgres_schema_version(conn: Any) -> int:
     """Return the highest applied PostgreSQL schema version, or 0 if uninitialized."""
     row = conn.execute(
@@ -475,5 +636,16 @@ def apply_postgres_migrations(conn: Any) -> int:
                 ON CONFLICT (version) DO NOTHING
                 """,
                 (2, now_dt),
+            )
+        if current < 3:
+            for stmt in _PG_V3_DDL:
+                conn.execute(stmt)
+            conn.execute(
+                """
+                INSERT INTO schema_migrations (version, applied_at_utc)
+                VALUES (%s, %s)
+                ON CONFLICT (version) DO NOTHING
+                """,
+                (3, now_dt),
             )
     return get_postgres_schema_version(conn)

@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import hashlib
+import json
+import math
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterable, Protocol, runtime_checkable
+import unicodedata
 
 from src.connectivity.models import (
     AnalysisApprovalToken,
@@ -720,3 +724,232 @@ class GovernanceRepository(Protocol):
         auth_service: Any = None,
         session_secret: str | None = None,
     ) -> list[MaintenanceFeedbackRecord]: ...
+
+    def create_dataset_version(
+        self,
+        *,
+        dataset_name: str,
+        version_tag: str,
+        asset_type: str,
+        site_id: str = "default",
+        asset_id: str | None = None,
+        window_start_utc: str | None = None,
+        window_end_utc: str | None = None,
+        inclusion_criteria: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> "DatasetVersionRecord": ...
+
+    def add_dataset_telemetry_links(
+        self,
+        *,
+        dataset_id: str,
+        telemetry_record_ids: Iterable[int],
+        snapshot_hashes: Iterable[str] = (),
+        site_id: str = "default",
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> int: ...
+
+    def freeze_dataset_version(
+        self,
+        *,
+        dataset_id: str,
+        site_id: str = "default",
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> "DatasetVersionRecord": ...
+
+    def archive_dataset_version(
+        self,
+        *,
+        dataset_id: str,
+        site_id: str = "default",
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> "DatasetVersionRecord": ...
+
+    def get_dataset_version(
+        self,
+        *,
+        dataset_id: str,
+        site_id: str = "default",
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> "DatasetVersionRecord | None": ...
+
+    def list_dataset_telemetry(
+        self,
+        *,
+        dataset_id: str,
+        site_id: str = "default",
+        limit: int = 1000,
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> list[NormalizedTelemetryRecord]: ...
+
+
+DATASET_STATUSES: tuple[str, ...] = ("DRAFT", "FROZEN", "ARCHIVED")
+DATASET_FINGERPRINT_VERSION = "DF.v1"
+
+
+@dataclass(frozen=True)
+class DatasetVersionRecord:
+    """Versioned, reproducible dataset metadata record (Stage 3D.4C)."""
+
+    dataset_id: str
+    site_id: str
+    dataset_name: str
+    version_tag: str
+    asset_type: str
+    status: str
+    fingerprint_version: str
+    row_count: int
+    created_by_user_id: str
+    created_by_username: str
+    created_at_utc: str
+    asset_id: str | None = None
+    window_start_utc: str | None = None
+    window_end_utc: str | None = None
+    content_sha256: str | None = None
+    inclusion_criteria: dict[str, Any] = field(default_factory=dict)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    frozen_at_utc: str | None = None
+    archived_at_utc: str | None = None
+
+
+def normalize_utc_timestamp_iso(value: str | datetime | None, *, field_name: str = "timestamp") -> str | None:
+    """Require a timezone-aware timestamp and normalize it to canonical UTC ISO-8601."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        if value.tzinfo is None:
+            raise ValueError(f"{field_name} must be timezone-aware.")
+        return value.astimezone(timezone.utc).isoformat()
+    raw = str(value).strip()
+    if not raw:
+        return None
+    if raw.endswith("Z"):
+        raw = raw[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid ISO-8601 timestamp for {field_name}: {value!r}") from exc
+    if dt.tzinfo is None:
+        raise ValueError(f"{field_name} must be timezone-aware (naive timestamps are rejected).")
+    return dt.astimezone(timezone.utc).isoformat()
+
+
+def _canonicalize_df_value(val: Any, *, field_name: str = "value") -> Any:
+    """Recursively normalize strings (NFC), floats (.15g, -0->0, finite), and JSON containers."""
+    if val is None or isinstance(val, bool):
+        return val
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite float in {field_name}: {val!r}")
+        if val == 0.0:
+            val = 0.0  # normalize -0.0 -> 0.0
+        # 15 significant digits ensures identical representation across SQLite REAL and PostgreSQL DOUBLE PRECISION.
+        return format(val, ".15g")
+    if isinstance(val, str):
+        return unicodedata.normalize("NFC", val)
+    if isinstance(val, (list, tuple)):
+        return [_canonicalize_df_value(item, field_name=field_name) for item in val]
+    if isinstance(val, dict):
+        return {
+            unicodedata.normalize("NFC", str(k)): _canonicalize_df_value(v, field_name=f"{field_name}.{k}")
+            for k, v in sorted(val.items(), key=lambda kv: unicodedata.normalize("NFC", str(kv[0])))
+        }
+    return unicodedata.normalize("NFC", str(val))
+
+
+def compute_dataset_fingerprint_df_v1(
+    *,
+    site_id: str,
+    asset_type: str,
+    asset_id: str | None,
+    window_start_utc: str | None,
+    window_end_utc: str | None,
+    inclusion_criteria: dict[str, Any] | None,
+    records: Iterable[NormalizedTelemetryRecord],
+) -> tuple[str, int]:
+    """Compute the canonical DF.v1 SHA-256 fingerprint over exact telemetry membership.
+
+    Float values are formatted with `.15g` after rejecting NaN/Inf and normalizing `-0.0`
+    to `0.0` to guarantee cross-engine parity between SQLite REAL and PostgreSQL DOUBLE PRECISION.
+    """
+    norm_site = unicodedata.normalize("NFC", str(site_id).strip().lower())
+    norm_atype = unicodedata.normalize("NFC", str(asset_type).strip().lower())
+    norm_aid = unicodedata.normalize("NFC", str(asset_id).strip()) if asset_id is not None else None
+    norm_start = normalize_utc_timestamp_iso(window_start_utc, field_name="window_start_utc")
+    norm_end = normalize_utc_timestamp_iso(window_end_utc, field_name="window_end_utc")
+
+    sel_meta = {
+        "site_id": norm_site,
+        "asset_type": norm_atype,
+        "asset_id": norm_aid,
+        "window_start_utc": norm_start,
+        "window_end_utc": norm_end,
+        "inclusion_criteria": _canonicalize_df_value(inclusion_criteria or {}, field_name="inclusion_criteria"),
+    }
+    meta_line = json.dumps(sel_meta, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+    from src.connectivity.conflict_resolver import build_scoped_dedup_key
+
+    seen_keys: set[tuple[str, str]] = set()
+    normalized_rows: list[tuple[tuple[Any, ...], str]] = []
+    for rec in records:
+        rec_site = norm_site
+        rec_atype = unicodedata.normalize("NFC", str(rec.asset_type).strip().lower())
+        rec_aid = unicodedata.normalize("NFC", str(rec.asset_id).strip())
+        rec_dedup = unicodedata.normalize(
+            "NFC",
+            json.dumps(list(build_scoped_dedup_key(rec)), separators=(",", ":"), ensure_ascii=False),
+        )
+        dedup_pair = (rec_site, rec_dedup)
+        if dedup_pair in seen_keys:
+            raise StorageIntegrityError(
+                f"Duplicate telemetry identity in dataset membership: site={rec_site}, key={rec_dedup}"
+            )
+        seen_keys.add(dedup_pair)
+
+        rec_sensor = unicodedata.normalize("NFC", str(rec.sensor_name))
+        ts_norm = normalize_utc_timestamp_iso(rec.source_timestamp_utc, field_name="source_timestamp_utc")
+        payload = {
+            "site_id": rec_site,
+            "asset_type": rec_atype,
+            "asset_id": rec_aid,
+            "scoped_dedup_key": rec_dedup,
+            "sensor_name": rec_sensor,
+            "sensor_value": _canonicalize_df_value(rec.sensor_value, field_name="sensor_value"),
+            "expected_unit": unicodedata.normalize("NFC", str(rec.expected_unit)),
+            "raw_unit": unicodedata.normalize("NFC", str(rec.raw_unit)) if rec.raw_unit is not None else None,
+            "source_timestamp_utc": ts_norm,
+            "source_provenance": unicodedata.normalize("NFC", str(rec.source_provenance)),
+            "is_simulated": rec.is_simulated,
+            "unit_verified": bool(rec.unit_verified),
+            "is_valid": bool(rec.is_valid),
+            "is_stale": bool(rec.is_stale),
+            "is_trusted": bool(rec.is_trusted),
+            "validation_issues": _canonicalize_df_value(list(rec.validation_issues), field_name="validation_issues"),
+            "metadata": _canonicalize_df_value(dict(rec.metadata), field_name="metadata"),
+        }
+        sort_key = (
+            rec_site,
+            rec_atype,
+            rec_aid,
+            rec_sensor,
+            (ts_norm is not None, ts_norm or ""),
+            rec_dedup,
+        )
+        normalized_rows.append(
+            (sort_key, json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False))
+        )
+
+    normalized_rows.sort(key=lambda item: item[0])
+    canonical_doc = "\n".join([DATASET_FINGERPRINT_VERSION, meta_line, *(row_json for _, row_json in normalized_rows)])
+    digest = hashlib.sha256(canonical_doc.encode("utf-8")).hexdigest()
+    return digest, len(normalized_rows)

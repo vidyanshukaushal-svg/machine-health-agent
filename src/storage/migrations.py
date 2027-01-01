@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 import sqlite3
 
-CURRENT_SCHEMA_VERSION = 5
+CURRENT_SCHEMA_VERSION = 6
 
 _V1_DDL = (
     """
@@ -571,6 +571,190 @@ _V5_DDL = (
 )
 
 
+_V6_DDL = (
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS uq_telemetry_site_asset_id
+    ON telemetry_records (site_id, asset_type, asset_id, id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS dataset_versions (
+        dataset_id TEXT PRIMARY KEY,
+        site_id TEXT NOT NULL DEFAULT 'default' REFERENCES sites(site_id) ON DELETE RESTRICT,
+        dataset_name TEXT NOT NULL,
+        version_tag TEXT NOT NULL,
+        asset_type TEXT NOT NULL,
+        asset_id TEXT,
+        window_start_utc TEXT,
+        window_end_utc TEXT,
+        status TEXT NOT NULL DEFAULT 'DRAFT' CHECK (status IN ('DRAFT', 'FROZEN', 'ARCHIVED')),
+        fingerprint_version TEXT NOT NULL DEFAULT 'DF.v1',
+        content_sha256 TEXT,
+        row_count INTEGER NOT NULL DEFAULT 0,
+        inclusion_criteria_json TEXT NOT NULL,
+        metadata_json TEXT NOT NULL,
+        created_by_user_id TEXT NOT NULL,
+        created_by_username TEXT NOT NULL,
+        created_at_utc TEXT NOT NULL,
+        frozen_at_utc TEXT,
+        archived_at_utc TEXT,
+        UNIQUE (site_id, dataset_name, version_tag),
+        UNIQUE (site_id, dataset_id),
+        UNIQUE (site_id, asset_type, dataset_id)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_dataset_versions_site_asset
+    ON dataset_versions (site_id, asset_type, asset_id, created_at_utc)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS dataset_telemetry_links (
+        site_id TEXT NOT NULL DEFAULT 'default',
+        dataset_id TEXT NOT NULL,
+        asset_type TEXT NOT NULL,
+        asset_id TEXT NOT NULL,
+        telemetry_record_id INTEGER NOT NULL,
+        PRIMARY KEY (dataset_id, telemetry_record_id),
+        FOREIGN KEY (site_id, asset_type, dataset_id)
+            REFERENCES dataset_versions(site_id, asset_type, dataset_id)
+            ON DELETE RESTRICT,
+        FOREIGN KEY (site_id, asset_type, asset_id, telemetry_record_id)
+            REFERENCES telemetry_records(site_id, asset_type, asset_id, id)
+            ON DELETE RESTRICT
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_dataset_telemetry_links_rec
+    ON dataset_telemetry_links (site_id, telemetry_record_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS dataset_snapshot_links (
+        site_id TEXT NOT NULL DEFAULT 'default',
+        dataset_id TEXT NOT NULL,
+        snapshot_hash TEXT NOT NULL,
+        PRIMARY KEY (dataset_id, snapshot_hash),
+        FOREIGN KEY (site_id, dataset_id)
+            REFERENCES dataset_versions(site_id, dataset_id)
+            ON DELETE RESTRICT,
+        FOREIGN KEY (site_id, snapshot_hash)
+            REFERENCES analysis_snapshots(site_id, snapshot_hash)
+            ON DELETE RESTRICT
+    )
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_dataset_versions_immutable
+    BEFORE UPDATE ON dataset_versions
+    BEGIN
+        SELECT RAISE(ABORT, 'invalid dataset_versions lifecycle transition')
+        WHERE (OLD.status = 'FROZEN' AND NEW.status = 'DRAFT')
+           OR (OLD.status = 'ARCHIVED' AND NEW.status <> 'ARCHIVED');
+
+        SELECT RAISE(ABORT, 'frozen or archived dataset_versions metadata is immutable')
+        WHERE OLD.status IN ('FROZEN', 'ARCHIVED')
+          AND (
+              NEW.dataset_id IS NOT OLD.dataset_id
+              OR NEW.site_id IS NOT OLD.site_id
+              OR NEW.dataset_name IS NOT OLD.dataset_name
+              OR NEW.version_tag IS NOT OLD.version_tag
+              OR NEW.asset_type IS NOT OLD.asset_type
+              OR NEW.asset_id IS NOT OLD.asset_id
+              OR NEW.window_start_utc IS NOT OLD.window_start_utc
+              OR NEW.window_end_utc IS NOT OLD.window_end_utc
+              OR NEW.fingerprint_version IS NOT OLD.fingerprint_version
+              OR NEW.content_sha256 IS NOT OLD.content_sha256
+              OR NEW.row_count IS NOT OLD.row_count
+              OR NEW.inclusion_criteria_json IS NOT OLD.inclusion_criteria_json
+              OR NEW.metadata_json IS NOT OLD.metadata_json
+              OR NEW.created_by_user_id IS NOT OLD.created_by_user_id
+              OR NEW.created_by_username IS NOT OLD.created_by_username
+              OR NEW.created_at_utc IS NOT OLD.created_at_utc
+              OR NEW.frozen_at_utc IS NOT OLD.frozen_at_utc
+          );
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_dataset_versions_no_delete_frozen
+    BEFORE DELETE ON dataset_versions
+    WHEN OLD.status IN ('FROZEN', 'ARCHIVED')
+    BEGIN
+        SELECT RAISE(ABORT, 'frozen or archived dataset_versions cannot be deleted');
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_dataset_telemetry_links_no_insert_frozen
+    BEFORE INSERT ON dataset_telemetry_links
+    BEGIN
+        SELECT RAISE(ABORT, 'cannot modify membership of non-DRAFT dataset_version')
+        WHERE EXISTS (
+            SELECT 1 FROM dataset_versions d
+            WHERE d.dataset_id = NEW.dataset_id AND d.status <> 'DRAFT'
+        );
+        SELECT RAISE(ABORT, 'telemetry asset_id does not match single-asset dataset_version')
+        WHERE EXISTS (
+            SELECT 1 FROM dataset_versions d
+            WHERE d.dataset_id = NEW.dataset_id
+              AND d.asset_id IS NOT NULL
+              AND d.asset_id <> NEW.asset_id
+        );
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_dataset_telemetry_links_no_update_frozen
+    BEFORE UPDATE ON dataset_telemetry_links
+    BEGIN
+        SELECT RAISE(ABORT, 'cannot update membership of non-DRAFT dataset_version')
+        WHERE EXISTS (
+            SELECT 1 FROM dataset_versions d
+            WHERE d.dataset_id = OLD.dataset_id AND d.status <> 'DRAFT'
+        );
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_dataset_telemetry_links_no_delete_frozen
+    BEFORE DELETE ON dataset_telemetry_links
+    BEGIN
+        SELECT RAISE(ABORT, 'cannot delete membership of non-DRAFT dataset_version')
+        WHERE EXISTS (
+            SELECT 1 FROM dataset_versions d
+            WHERE d.dataset_id = OLD.dataset_id AND d.status <> 'DRAFT'
+        );
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_dataset_snapshot_links_no_insert_frozen
+    BEFORE INSERT ON dataset_snapshot_links
+    BEGIN
+        SELECT RAISE(ABORT, 'cannot modify snapshot membership of non-DRAFT dataset_version')
+        WHERE EXISTS (
+            SELECT 1 FROM dataset_versions d
+            WHERE d.dataset_id = NEW.dataset_id AND d.status <> 'DRAFT'
+        );
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_dataset_snapshot_links_no_update_frozen
+    BEFORE UPDATE ON dataset_snapshot_links
+    BEGIN
+        SELECT RAISE(ABORT, 'cannot update snapshot membership of non-DRAFT dataset_version')
+        WHERE EXISTS (
+            SELECT 1 FROM dataset_versions d
+            WHERE d.dataset_id = OLD.dataset_id AND d.status <> 'DRAFT'
+        );
+    END
+    """,
+    """
+    CREATE TRIGGER IF NOT EXISTS trg_dataset_snapshot_links_no_delete_frozen
+    BEFORE DELETE ON dataset_snapshot_links
+    BEGIN
+        SELECT RAISE(ABORT, 'cannot delete snapshot membership of non-DRAFT dataset_version')
+        WHERE EXISTS (
+            SELECT 1 FROM dataset_versions d
+            WHERE d.dataset_id = OLD.dataset_id AND d.status <> 'DRAFT'
+        );
+    END
+    """,
+)
+
+
 def get_schema_version(conn: sqlite3.Connection) -> int:
     """Return the highest applied schema version, or 0 if uninitialized."""
     cur = conn.execute(
@@ -667,6 +851,13 @@ def apply_migrations(conn: sqlite3.Connection) -> int:
             conn.execute(
                 "INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
                 (5, now_iso),
+            )
+        if current < 6:
+            for stmt in _V6_DDL:
+                conn.execute(stmt)
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, applied_at_utc) VALUES (?, ?)",
+                (6, now_iso),
             )
         fk_violations = conn.execute("PRAGMA foreign_key_check").fetchall()
         if fk_violations:

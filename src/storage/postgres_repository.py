@@ -2548,3 +2548,469 @@ class PostgresTelemetryRepository(TelemetryRepository):
                 tuple(params),
             ).fetchall()
             return [self._load_feedback_with_reviews_pg(conn, r) for r in rows]
+
+    @staticmethod
+    def _row_to_dataset_version(row: dict[str, Any]) -> Any:
+        from src.storage.repository import DatasetVersionRecord
+
+        return DatasetVersionRecord(
+            dataset_id=str(row["dataset_id"]),
+            site_id=str(row["site_id"]),
+            dataset_name=str(row["dataset_name"]),
+            version_tag=str(row["version_tag"]),
+            asset_type=str(row["asset_type"]),
+            asset_id=row["asset_id"],
+            window_start_utc=_dt_to_utc_iso(row["window_start_utc"]) if row["window_start_utc"] is not None else None,
+            window_end_utc=_dt_to_utc_iso(row["window_end_utc"]) if row["window_end_utc"] is not None else None,
+            status=str(row["status"]),
+            fingerprint_version=str(row["fingerprint_version"]),
+            content_sha256=row["content_sha256"],
+            row_count=int(row["row_count"]),
+            inclusion_criteria=_parse_json_col(row["inclusion_criteria_json"]),
+            metadata=_parse_json_col(row["metadata_json"]),
+            created_by_user_id=str(row["created_by_user_id"]),
+            created_by_username=str(row["created_by_username"]),
+            created_at_utc=str(_dt_to_utc_iso(row["created_at_utc"])),
+            frozen_at_utc=_dt_to_utc_iso(row["frozen_at_utc"]) if row["frozen_at_utc"] is not None else None,
+            archived_at_utc=_dt_to_utc_iso(row["archived_at_utc"]) if row["archived_at_utc"] is not None else None,
+        )
+
+    def create_dataset_version(
+        self,
+        *,
+        dataset_name: str,
+        version_tag: str,
+        asset_type: str,
+        site_id: str = "default",
+        asset_id: str | None = None,
+        window_start_utc: str | None = None,
+        window_end_utc: str | None = None,
+        inclusion_criteria: dict[str, Any] | None = None,
+        metadata: dict[str, Any] | None = None,
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> Any:
+        from src.security.models import AuthenticationError
+        from src.security.rbac import Permission, authorize_site_access
+        from src.storage.repository import DATASET_FINGERPRINT_VERSION, normalize_utc_timestamp_iso
+
+        if auth_service is None or not isinstance(session_secret, str) or not session_secret.strip():
+            raise AuthenticationError("Authentication required to create dataset version.")
+
+        ctx, norm_site = authorize_site_access(
+            auth_service,
+            session_secret,
+            site_id,
+            Permission.MANAGE_DATASETS,
+            resource_type="dataset_version",
+            resource_id=f"{dataset_name}:{version_tag}",
+        )
+        norm_name = str(dataset_name or "").strip()
+        norm_tag = str(version_tag or "").strip()
+        norm_atype = str(asset_type or "").strip().lower()
+        norm_aid = str(asset_id).strip() if asset_id is not None and str(asset_id).strip() else None
+        if not norm_name or not norm_tag or not norm_atype:
+            raise ValueError("dataset_name, version_tag, and asset_type must be non-empty.")
+
+        norm_start = normalize_utc_timestamp_iso(window_start_utc, field_name="window_start_utc")
+        norm_end = normalize_utc_timestamp_iso(window_end_utc, field_name="window_end_utc")
+        if norm_start and norm_end and norm_start > norm_end:
+            raise ValueError("window_start_utc must be <= window_end_utc.")
+
+        dataset_id = str(uuid.uuid4())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connection() as conn:
+            try:
+                with conn.transaction():
+                    conn.execute(
+                        """
+                        INSERT INTO dataset_versions (
+                            dataset_id, site_id, dataset_name, version_tag, asset_type, asset_id,
+                            window_start_utc, window_end_utc, status, fingerprint_version,
+                            content_sha256, row_count, inclusion_criteria_json, metadata_json,
+                            created_by_user_id, created_by_username, created_at_utc
+                        ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'DRAFT', %s, NULL, 0, %s, %s, %s, %s, %s)
+                        """,
+                        (
+                            dataset_id,
+                            norm_site,
+                            norm_name,
+                            norm_tag,
+                            norm_atype,
+                            norm_aid,
+                            norm_start,
+                            norm_end,
+                            DATASET_FINGERPRINT_VERSION,
+                            Jsonb(inclusion_criteria or {}),
+                            Jsonb(metadata or {}),
+                            ctx.user_id,
+                            ctx.username,
+                            now_iso,
+                        ),
+                    )
+                    self._insert_audit_event_in_tx(
+                        conn,
+                        occurred_at_utc=now_iso,
+                        actor_user_id=ctx.user_id,
+                        actor_username=ctx.username,
+                        actor_role=ctx.role.value,
+                        action="DATASET_CREATED",
+                        resource_type="dataset_version",
+                        resource_id=dataset_id,
+                        outcome="SUCCESS",
+                        site_id=norm_site,
+                        metadata={
+                            "dataset_name": norm_name,
+                            "version_tag": norm_tag,
+                            "asset_type": norm_atype,
+                            "asset_id": norm_aid or "FLEET",
+                            "site_id": norm_site,
+                        },
+                    )
+                    row = conn.execute(
+                        "SELECT * FROM dataset_versions WHERE dataset_id = %s", (dataset_id,)
+                    ).fetchone()
+                    return self._row_to_dataset_version(row)
+            except psycopg.Error as exc:
+                raise map_postgres_error(exc, "create_dataset_version") from exc
+
+    def add_dataset_telemetry_links(
+        self,
+        *,
+        dataset_id: str,
+        telemetry_record_ids: Iterable[int],
+        snapshot_hashes: Iterable[str] = (),
+        site_id: str = "default",
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> int:
+        from src.security.models import AuthenticationError
+        from src.security.rbac import Permission, authorize_site_access
+
+        if auth_service is None or not isinstance(session_secret, str) or not session_secret.strip():
+            raise AuthenticationError("Authentication required to modify dataset membership.")
+
+        _, norm_site = authorize_site_access(
+            auth_service,
+            session_secret,
+            site_id,
+            Permission.MANAGE_DATASETS,
+            resource_type="dataset_version",
+            resource_id=str(dataset_id),
+        )
+        norm_ds_id = str(dataset_id or "").strip()
+        rec_ids = [int(rid) for rid in telemetry_record_ids]
+        snap_list = [str(s).strip() for s in snapshot_hashes if str(s).strip()]
+
+        with self._connection() as conn:
+            try:
+                with conn.transaction():
+                    ds = conn.execute(
+                        "SELECT * FROM dataset_versions WHERE dataset_id = %s FOR UPDATE",
+                        (norm_ds_id,),
+                    ).fetchone()
+                    if ds is None:
+                        raise StorageIntegrityError(f"Dataset '{norm_ds_id}' does not exist.")
+                    if str(ds["site_id"]) != norm_site:
+                        raise StorageIntegrityError(
+                            f"Cross-site dataset access rejected: dataset '{norm_ds_id}' belongs to '{ds['site_id']}', not '{norm_site}'."
+                        )
+                    if str(ds["status"]) != "DRAFT":
+                        raise StorageIntegrityError(
+                            f"Cannot add membership to dataset '{norm_ds_id}' in status '{ds['status']}'."
+                        )
+
+                    ds_atype = str(ds["asset_type"])
+                    ds_aid = ds["asset_id"]
+                    existing_dedup_rows = conn.execute(
+                        """
+                        SELECT tr.scoped_dedup_key FROM dataset_telemetry_links l
+                        JOIN telemetry_records tr ON tr.id = l.telemetry_record_id
+                        WHERE l.dataset_id = %s
+                        """,
+                        (norm_ds_id,),
+                    ).fetchall()
+                    seen_dedup = {str(r["scoped_dedup_key"]) for r in existing_dedup_rows}
+
+                    added = 0
+                    for rid in rec_ids:
+                        tr = conn.execute(
+                            "SELECT id, site_id, asset_type, asset_id, scoped_dedup_key FROM telemetry_records WHERE id = %s",
+                            (rid,),
+                        ).fetchone()
+                        if tr is None:
+                            raise StorageIntegrityError(f"Telemetry record {rid} does not exist.")
+                        if str(tr["site_id"]) != norm_site:
+                            raise StorageIntegrityError(
+                                f"Cross-site telemetry rejected: record {rid} belongs to '{tr['site_id']}', not '{norm_site}'."
+                            )
+                        if str(tr["asset_type"]) != ds_atype:
+                            raise StorageIntegrityError(
+                                f"Cross-asset-type telemetry rejected: record {rid} has '{tr['asset_type']}', dataset expects '{ds_atype}'."
+                            )
+                        if ds_aid is not None and str(tr["asset_id"]) != str(ds_aid):
+                            raise StorageIntegrityError(
+                                f"Cross-asset telemetry rejected: record {rid} has '{tr['asset_id']}', dataset expects '{ds_aid}'."
+                            )
+                        dedup_k = str(tr["scoped_dedup_key"])
+                        if dedup_k in seen_dedup:
+                            raise DuplicateEntityError(
+                                f"Duplicate telemetry membership rejected for dataset '{norm_ds_id}': key={dedup_k}"
+                            )
+                        seen_dedup.add(dedup_k)
+                        conn.execute(
+                            """
+                            INSERT INTO dataset_telemetry_links (site_id, dataset_id, asset_type, asset_id, telemetry_record_id)
+                            VALUES (%s, %s, %s, %s, %s)
+                            """,
+                            (norm_site, norm_ds_id, ds_atype, str(tr["asset_id"]), rid),
+                        )
+                        added += 1
+
+                    for sh in snap_list:
+                        snap = conn.execute(
+                            "SELECT site_id, asset_type, asset_id FROM analysis_snapshots WHERE snapshot_hash = %s",
+                            (sh,),
+                        ).fetchone()
+                        if snap is None:
+                            raise StorageIntegrityError(f"Referenced snapshot '{sh}' does not exist.")
+                        if str(snap["site_id"]) != norm_site or str(snap["asset_type"]) != ds_atype:
+                            raise StorageIntegrityError("Snapshot site/asset_type does not match dataset.")
+                        if ds_aid is not None and str(snap["asset_id"]) != str(ds_aid):
+                            raise StorageIntegrityError("Snapshot asset_id does not match dataset.")
+                        conn.execute(
+                            "INSERT INTO dataset_snapshot_links (site_id, dataset_id, snapshot_hash) VALUES (%s, %s, %s)",
+                            (norm_site, norm_ds_id, sh),
+                        )
+
+                    return added
+            except psycopg.Error as exc:
+                raise map_postgres_error(exc, "add_dataset_telemetry_links") from exc
+
+    def freeze_dataset_version(
+        self,
+        *,
+        dataset_id: str,
+        site_id: str = "default",
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> Any:
+        from src.security.models import AuthenticationError
+        from src.security.rbac import Permission, authorize_site_access
+        from src.storage.repository import compute_dataset_fingerprint_df_v1
+
+        if auth_service is None or not isinstance(session_secret, str) or not session_secret.strip():
+            raise AuthenticationError("Authentication required to freeze dataset version.")
+
+        ctx, norm_site = authorize_site_access(
+            auth_service,
+            session_secret,
+            site_id,
+            Permission.FREEZE_DATASET,
+            resource_type="dataset_version",
+            resource_id=str(dataset_id),
+        )
+        norm_ds_id = str(dataset_id or "").strip()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connection() as conn:
+            try:
+                with conn.transaction():
+                    ds = conn.execute(
+                        "SELECT * FROM dataset_versions WHERE dataset_id = %s FOR UPDATE",
+                        (norm_ds_id,),
+                    ).fetchone()
+                    if ds is None:
+                        raise StorageIntegrityError(f"Dataset '{norm_ds_id}' does not exist.")
+                    if str(ds["site_id"]) != norm_site:
+                        raise StorageIntegrityError(f"Cross-site freeze rejected for dataset '{norm_ds_id}'.")
+                    if str(ds["status"]) == "FROZEN":
+                        return self._row_to_dataset_version(ds)
+                    if str(ds["status"]) != "DRAFT":
+                        raise StorageIntegrityError(
+                            f"Cannot freeze dataset '{norm_ds_id}' from status '{ds['status']}'."
+                        )
+
+                    tel_rows = conn.execute(
+                        """
+                        SELECT tr.* FROM dataset_telemetry_links l
+                        JOIN telemetry_records tr ON tr.id = l.telemetry_record_id
+                        WHERE l.site_id = %s AND l.dataset_id = %s
+                        ORDER BY tr.source_timestamp_utc ASC, tr.id ASC
+                        """,
+                        (norm_site, norm_ds_id),
+                    ).fetchall()
+                    records = [self._row_to_record(r) for r in tel_rows]
+                    digest, row_cnt = compute_dataset_fingerprint_df_v1(
+                        site_id=norm_site,
+                        asset_type=str(ds["asset_type"]),
+                        asset_id=ds["asset_id"],
+                        window_start_utc=_dt_to_utc_iso(ds["window_start_utc"]) if ds["window_start_utc"] is not None else None,
+                        window_end_utc=_dt_to_utc_iso(ds["window_end_utc"]) if ds["window_end_utc"] is not None else None,
+                        inclusion_criteria=_parse_json_col(ds["inclusion_criteria_json"]),
+                        records=records,
+                    )
+                    conn.execute(
+                        """
+                        UPDATE dataset_versions
+                        SET status = 'FROZEN', content_sha256 = %s, row_count = %s, frozen_at_utc = %s
+                        WHERE dataset_id = %s
+                        """,
+                        (digest, row_cnt, now_iso, norm_ds_id),
+                    )
+                    self._insert_audit_event_in_tx(
+                        conn,
+                        occurred_at_utc=now_iso,
+                        actor_user_id=ctx.user_id,
+                        actor_username=ctx.username,
+                        actor_role=ctx.role.value,
+                        action="DATASET_FROZEN",
+                        resource_type="dataset_version",
+                        resource_id=norm_ds_id,
+                        outcome="SUCCESS",
+                        site_id=norm_site,
+                        metadata={
+                            "dataset_name": str(ds["dataset_name"]),
+                            "version_tag": str(ds["version_tag"]),
+                            "content_sha256": digest,
+                            "row_count": row_cnt,
+                            "site_id": norm_site,
+                        },
+                    )
+                    updated = conn.execute(
+                        "SELECT * FROM dataset_versions WHERE dataset_id = %s", (norm_ds_id,)
+                    ).fetchone()
+                    return self._row_to_dataset_version(updated)
+            except psycopg.Error as exc:
+                raise map_postgres_error(exc, "freeze_dataset_version") from exc
+
+    def archive_dataset_version(
+        self,
+        *,
+        dataset_id: str,
+        site_id: str = "default",
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> Any:
+        from src.security.models import AuthenticationError
+        from src.security.rbac import Permission, authorize_site_access
+
+        if auth_service is None or not isinstance(session_secret, str) or not session_secret.strip():
+            raise AuthenticationError("Authentication required to archive dataset version.")
+
+        ctx, norm_site = authorize_site_access(
+            auth_service,
+            session_secret,
+            site_id,
+            Permission.ARCHIVE_DATASET,
+            resource_type="dataset_version",
+            resource_id=str(dataset_id),
+        )
+        norm_ds_id = str(dataset_id or "").strip()
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._connection() as conn:
+            try:
+                with conn.transaction():
+                    ds = conn.execute(
+                        "SELECT * FROM dataset_versions WHERE dataset_id = %s FOR UPDATE",
+                        (norm_ds_id,),
+                    ).fetchone()
+                    if ds is None:
+                        raise StorageIntegrityError(f"Dataset '{norm_ds_id}' does not exist.")
+                    if str(ds["site_id"]) != norm_site:
+                        raise StorageIntegrityError(f"Cross-site archive rejected for dataset '{norm_ds_id}'.")
+                    if str(ds["status"]) == "ARCHIVED":
+                        return self._row_to_dataset_version(ds)
+                    conn.execute(
+                        "UPDATE dataset_versions SET status = 'ARCHIVED', archived_at_utc = %s WHERE dataset_id = %s",
+                        (now_iso, norm_ds_id),
+                    )
+                    self._insert_audit_event_in_tx(
+                        conn,
+                        occurred_at_utc=now_iso,
+                        actor_user_id=ctx.user_id,
+                        actor_username=ctx.username,
+                        actor_role=ctx.role.value,
+                        action="DATASET_ARCHIVED",
+                        resource_type="dataset_version",
+                        resource_id=norm_ds_id,
+                        outcome="SUCCESS",
+                        site_id=norm_site,
+                        metadata={
+                            "dataset_name": str(ds["dataset_name"]),
+                            "version_tag": str(ds["version_tag"]),
+                            "previous_status": str(ds["status"]),
+                            "site_id": norm_site,
+                        },
+                    )
+                    updated = conn.execute(
+                        "SELECT * FROM dataset_versions WHERE dataset_id = %s", (norm_ds_id,)
+                    ).fetchone()
+                    return self._row_to_dataset_version(updated)
+            except psycopg.Error as exc:
+                raise map_postgres_error(exc, "archive_dataset_version") from exc
+
+    def get_dataset_version(
+        self,
+        *,
+        dataset_id: str,
+        site_id: str = "default",
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> Any:
+        from src.security.models import AuthenticationError
+        from src.security.rbac import Permission, authorize_site_access
+
+        if auth_service is None or not isinstance(session_secret, str) or not session_secret.strip():
+            raise AuthenticationError("Authentication required to view dataset version.")
+
+        _, norm_site = authorize_site_access(
+            auth_service,
+            session_secret,
+            site_id,
+            Permission.VIEW_GOVERNANCE,
+            resource_type="dataset_version",
+            resource_id=str(dataset_id),
+        )
+        with self._connection() as conn:
+            row = conn.execute(
+                "SELECT * FROM dataset_versions WHERE site_id = %s AND dataset_id = %s",
+                (norm_site, str(dataset_id).strip()),
+            ).fetchone()
+            return self._row_to_dataset_version(row) if row is not None else None
+
+    def list_dataset_telemetry(
+        self,
+        *,
+        dataset_id: str,
+        site_id: str = "default",
+        limit: int = 1000,
+        auth_service: Any = None,
+        session_secret: str | None = None,
+    ) -> list[NormalizedTelemetryRecord]:
+        from src.security.models import AuthenticationError
+        from src.security.rbac import Permission, authorize_site_access
+
+        if auth_service is None or not isinstance(session_secret, str) or not session_secret.strip():
+            raise AuthenticationError("Authentication required to list dataset telemetry.")
+
+        _, norm_site = authorize_site_access(
+            auth_service,
+            session_secret,
+            site_id,
+            Permission.VIEW_GOVERNANCE,
+            resource_type="dataset_version",
+            resource_id=str(dataset_id),
+        )
+        eff_limit = max(1, min(10000, int(limit)))
+        with self._connection() as conn:
+            rows = conn.execute(
+                """
+                SELECT tr.* FROM dataset_telemetry_links l
+                JOIN telemetry_records tr ON tr.id = l.telemetry_record_id
+                WHERE l.site_id = %s AND l.dataset_id = %s
+                ORDER BY tr.source_timestamp_utc ASC, tr.id ASC
+                LIMIT %s
+                """,
+                (norm_site, str(dataset_id).strip(), eff_limit),
+            ).fetchall()
+            return [self._row_to_record(r) for r in rows]

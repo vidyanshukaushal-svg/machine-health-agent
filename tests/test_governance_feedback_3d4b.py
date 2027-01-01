@@ -259,10 +259,10 @@ class TestGovernanceFeedbackSqlite(unittest.TestCase):
             repo.initialize()
             try:
                 self.assertIsInstance(repo, GovernanceRepository)
-                self.assertEqual(CURRENT_SCHEMA_VERSION, 5)
-                self.assertEqual(get_schema_version(repo._require_conn()), 5)
+                self.assertEqual(CURRENT_SCHEMA_VERSION, 6)
+                self.assertEqual(get_schema_version(repo._require_conn()), CURRENT_SCHEMA_VERSION)
                 # Repeated migration is idempotent
-                self.assertEqual(apply_migrations(repo._require_conn()), 5)
+                self.assertEqual(apply_migrations(repo._require_conn()), CURRENT_SCHEMA_VERSION)
 
                 fx = _seed_analysis_fixture(repo)
                 fb = repo.submit_maintenance_feedback(
@@ -640,7 +640,7 @@ class TestGovernanceFeedbackSqlite(unittest.TestCase):
             repo.initialize()
             try:
                 conn = repo._require_conn()
-                self.assertEqual(get_schema_version(conn), 5)
+                self.assertEqual(get_schema_version(conn), CURRENT_SCHEMA_VERSION)
                 # Pre-existing v4 records preserved intact
                 self.assertEqual(
                     conn.execute("SELECT username FROM users WHERE user_id = 'u-v4'").fetchone()["username"],
@@ -656,7 +656,7 @@ class TestGovernanceFeedbackSqlite(unittest.TestCase):
                 self.assertIn("feedback_reviews", tables_after)
                 self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
                 # Idempotent re-run
-                self.assertEqual(apply_migrations(conn), 5)
+                self.assertEqual(apply_migrations(conn), CURRENT_SCHEMA_VERSION)
             finally:
                 repo.close()
 
