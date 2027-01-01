@@ -62,6 +62,15 @@ class DatabaseInspectionResult:
     error: str | None = None
 
 
+def _normalize_path_separators(text: str) -> str:
+    """Normalize Windows-style relative backslashes to POSIX separators while preserving drive/UNC roots."""
+    if text.startswith("\\\\"):
+        return text
+    if len(text) >= 2 and text[1] == ":" and text[0].isalpha():
+        return text
+    return text.replace("\\", "/")
+
+
 def normalize_db_path(
     raw_path: Path | str,
     *,
@@ -75,7 +84,7 @@ def normalize_db_path(
         raise DatabaseConfigError("Database path cannot be empty.")
 
     # Normalize mixed slashes cleanly before Path construction
-    candidate = Path(text).expanduser()
+    candidate = Path(_normalize_path_separators(text)).expanduser()
     if not candidate.is_absolute():
         anchor = Path(base_dir) if base_dir is not None else Path.cwd()
         candidate = anchor / candidate

@@ -172,6 +172,17 @@ class TestStage3D1AConfigAndMigrations(unittest.TestCase):
             with self.assertRaises(DatabaseConfigError):
                 normalize_db_path(base)
 
+            # 7. Cross-platform separator normalization converts relative backslashes to POSIX
+            #    while preserving Windows drive and UNC roots and POSIX absolute paths.
+            from pathlib import PurePosixPath
+            from src.storage.config import _normalize_path_separators
+
+            self.assertEqual(PurePosixPath(_normalize_path_separators(r"sub\hist.db")), PurePosixPath("sub/hist.db"))
+            self.assertEqual(PurePosixPath(_normalize_path_separators(r"data\shared.db")), PurePosixPath("data/shared.db"))
+            self.assertEqual(_normalize_path_separators("/var/lib/mhi/app.db"), "/var/lib/mhi/app.db")
+            self.assertEqual(_normalize_path_separators(r"C:\mhi\app.db"), r"C:\mhi\app.db")
+            self.assertEqual(_normalize_path_separators(r"\\server\share\app.db"), r"\\server\share\app.db")
+
     def test_missing_db_fails_closed_and_conflicting_env_fails_in_dashboard(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
