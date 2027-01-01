@@ -48,6 +48,8 @@ from src.storage.migrate_to_postgres import (
     IDENTITY_SEQUENCE_COLUMNS,
     MIGRATION_TABLE_ORDER,
     TABLE_SPECS,
+    _normalize_site_distribution,
+    _verify_site_distributions,
     convert_sqlite_row_for_postgres,
     main as migrate_main,
     open_sqlite_readonly,
@@ -629,6 +631,126 @@ class TestSqliteToPostgresMigrationUnit(unittest.TestCase):
 
         rc = migrate_main(["--sqlite-path", "nonexistent_missing_12345.db", "--dry-run"])
         self.assertEqual(rc, 1)
+
+    def test_site_distribution_null_ordering_and_mixed_sites(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "source_null_sites.db"
+            _populate_rich_sqlite_v4(db_path)
+            sq_conn = open_sqlite_readonly(db_path)
+            try:
+                # Build expected site distributions from SQLite, but return them in
+                # PostgreSQL-style NULLS LAST order / reversed insertion order to prove
+                # both SQL ordering and canonical normalization match deterministically.
+                sq_dists: dict[str, list[dict[str, object]]] = {}
+                for table in MIGRATION_TABLE_ORDER:
+                    spec = TABLE_SPECS[table]
+                    if spec.site_column is None:
+                        continue
+                    rows = sq_conn.execute(
+                        f"SELECT {spec.site_column} AS site_id, COUNT(*) AS cnt FROM {table} "
+                        f"GROUP BY {spec.site_column}"
+                    ).fetchall()
+                    # Force NULLS LAST order (opposite of SQLite's default NULLS FIRST)
+                    nulls_last = sorted(
+                        rows,
+                        key=lambda r: (r["site_id"] is None, "" if r["site_id"] is None else str(r["site_id"])),
+                    )
+                    sq_dists[table] = [
+                        {"site_id": r["site_id"], "cnt": int(r["cnt"])} for r in nulls_last
+                    ]
+
+                # Confirm test fixture actually has mixed NULL and non-NULL audit_events rows
+                audit_sites = {r["site_id"]: r["cnt"] for r in sq_dists["audit_events"]}
+                self.assertIn(None, audit_sites)
+                self.assertIn("default", audit_sites)
+                self.assertIn("plant_west", audit_sites)
+                self.assertGreaterEqual(int(audit_sites[None]), 2)
+
+                class _DistPgConn(_FakePgConnection):
+                    def execute(self, sql: str, params=None):
+                        norm = " ".join(sql.split())
+                        self.executed.append((norm, params))
+                        if "GROUP BY " in norm and " FROM " in norm:
+                            after_from = norm.split(" FROM ", 1)[1]
+                            tbl = after_from.split(" ", 1)[0]
+                            return _FakePgCursor(self, sq_dists[tbl])
+                        return super().execute(sql, params)
+
+                pg_conn = _DistPgConn(schema_version=1)
+                _verify_site_distributions(sq_conn, pg_conn)
+
+                # Confirm SQL uses explicit portable NULL-first CASE ordering
+                pg_group_sqls = [sql for sql, _ in pg_conn.executed if "GROUP BY" in sql]
+                self.assertTrue(pg_group_sqls)
+                for sql in pg_group_sqls:
+                    self.assertIn("CASE WHEN site_id IS NULL THEN 0 ELSE 1 END ASC", sql)
+
+                # Confirm None stays None (not converted to placeholder string)
+                normalized = _normalize_site_distribution(
+                    [("plant_west", 2), (None, 3), ("default", 4)]
+                )
+                self.assertEqual(normalized, [(None, 3), ("default", 4), ("plant_west", 2)])
+                self.assertIsNone(normalized[0][0])
+            finally:
+                sq_conn.close()
+
+    def test_site_distribution_genuine_mismatch_still_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "source_mismatch.db"
+            _populate_rich_sqlite_v4(db_path)
+            sq_conn = open_sqlite_readonly(db_path)
+            try:
+                base_dists: dict[str, list[dict[str, object]]] = {}
+                for table in MIGRATION_TABLE_ORDER:
+                    spec = TABLE_SPECS[table]
+                    if spec.site_column is None:
+                        continue
+                    rows = sq_conn.execute(
+                        f"SELECT {spec.site_column} AS site_id, COUNT(*) AS cnt FROM {table} "
+                        f"GROUP BY {spec.site_column}"
+                    ).fetchall()
+                    base_dists[table] = [
+                        {"site_id": r["site_id"], "cnt": int(r["cnt"])} for r in rows
+                    ]
+
+                class _MismatchPgConn(_FakePgConnection):
+                    def __init__(self, override_audit: list[dict[str, object]]) -> None:
+                        super().__init__(schema_version=1)
+                        self._override_audit = override_audit
+
+                    def execute(self, sql: str, params=None):
+                        norm = " ".join(sql.split())
+                        if "GROUP BY " in norm and " FROM " in norm:
+                            after_from = norm.split(" FROM ", 1)[1]
+                            tbl = after_from.split(" ", 1)[0]
+                            if tbl == "audit_events":
+                                return _FakePgCursor(self, self._override_audit)
+                            return _FakePgCursor(self, base_dists[tbl])
+                        return super().execute(sql, params)
+
+                # 1. NULL count mismatch must fail
+                wrong_null_cnt = [
+                    {
+                        "site_id": r["site_id"],
+                        "cnt": (int(r["cnt"]) + 1 if r["site_id"] is None else int(r["cnt"])),
+                    }
+                    for r in base_dists["audit_events"]
+                ]
+                with self.assertRaises(StorageIntegrityError):
+                    _verify_site_distributions(sq_conn, _MismatchPgConn(wrong_null_cnt))
+
+                # 2. Replacing NULL with string "None" or "" placeholder must fail
+                placeholder_null = [
+                    {
+                        "site_id": ("None" if r["site_id"] is None else r["site_id"]),
+                        "cnt": int(r["cnt"]),
+                    }
+                    for r in base_dists["audit_events"]
+                ]
+                with self.assertRaises(StorageIntegrityError):
+                    _verify_site_distributions(sq_conn, _MismatchPgConn(placeholder_null))
+            finally:
+                sq_conn.close()
 
 
 @unittest.skipUnless(

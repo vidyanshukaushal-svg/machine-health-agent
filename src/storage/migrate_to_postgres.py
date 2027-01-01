@@ -834,24 +834,36 @@ def _verify_foreign_keys_pg(pg_conn: Any) -> None:
             raise StorageIntegrityError(f"Foreign-key integrity failure ({label}): {cnt} orphan rows.")
 
 
+def _normalize_site_distribution(rows: Iterable[tuple[str | None, int]]) -> list[tuple[str | None, int]]:
+    """Sort `(site_id, count)` pairs deterministically with `None` first, preserving `None`."""
+    return sorted(
+        ((sid, int(cnt)) for sid, cnt in rows),
+        key=lambda item: (item[0] is not None, "" if item[0] is None else str(item[0])),
+    )
+
+
 def _verify_site_distributions(sqlite_conn: sqlite3.Connection, pg_conn: Any) -> None:
     for table in MIGRATION_TABLE_ORDER:
         spec = TABLE_SPECS[table]
         if spec.site_column is None:
             continue
+        order_sql = (
+            f"ORDER BY CASE WHEN {spec.site_column} IS NULL THEN 0 ELSE 1 END ASC, "
+            f"{spec.site_column} ASC"
+        )
         sq_rows = sqlite_conn.execute(
             f"SELECT {spec.site_column} AS site_id, COUNT(*) AS cnt FROM {table} "
-            f"GROUP BY {spec.site_column} ORDER BY {spec.site_column} ASC"
+            f"GROUP BY {spec.site_column} {order_sql}"
         ).fetchall()
         pg_rows = pg_conn.execute(
             f"SELECT {spec.site_column} AS site_id, COUNT(*) AS cnt FROM {table} "
-            f"GROUP BY {spec.site_column} ORDER BY {spec.site_column} ASC"
+            f"GROUP BY {spec.site_column} {order_sql}"
         ).fetchall()
-        sq_dist = [(r["site_id"], int(r["cnt"])) for r in sq_rows]
-        pg_dist = [
+        sq_dist = _normalize_site_distribution((r["site_id"], int(r["cnt"])) for r in sq_rows)
+        pg_dist = _normalize_site_distribution(
             (r["site_id"] if isinstance(r, dict) else r[0], int(r["cnt"] if isinstance(r, dict) else r[1]))
             for r in pg_rows
-        ]
+        )
         if sq_dist != pg_dist:
             raise StorageIntegrityError(
                 f"Site distribution mismatch in {table}: SQLite={sq_dist} vs PostgreSQL={pg_dist}."
