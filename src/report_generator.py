@@ -3045,115 +3045,35 @@ def build_factory_report_data(
     telemetry_metadata=None,
 ):
     """Aggregate actual motor and pump analysis outputs into a Factory Intelligence report dict."""
-    motor_analyses = (
-        motor_bundle.get("motor_analyses", {})
-        if isinstance(motor_bundle, dict) and not motor_bundle.get("error")
-        else {}
-    )
-    pump_analyses = (
-        pump_bundle.get("pump_analyses", {})
-        if isinstance(pump_bundle, dict) and not pump_bundle.get("error")
-        else {}
+    from src.factory_intelligence import build_factory_summary_from_bundles
+
+    summary = build_factory_summary_from_bundles(
+        motor_bundle,
+        pump_bundle,
+        motor_decision_builder=motor_decision_builder,
     )
 
-    condition_counts = {
-        "Normal": 0,
-        "Warning": 0,
-        "Critical": 0,
-        "Insufficient Data": 0,
-    }
-    trusted_count = 0
-    untrusted_count = 0
-    urgency_counts = {tier: 0 for tier in _FACTORY_URGENCY_TIERS}
-    asset_rows = []
-
-    for mid in sorted(motor_analyses.keys()):
-        ma = motor_analyses[mid] if isinstance(motor_analyses[mid], dict) else {}
-        status = ma.get("overall_status", "Insufficient Data")
-        condition_counts[status if status in condition_counts else "Insufficient Data"] += 1
-        dq = ma.get("data_quality") if isinstance(ma.get("data_quality"), dict) else {}
-
-        raw_dec = None
-        if callable(motor_decision_builder):
-            try:
-                raw_dec = motor_decision_builder(mid, ma)
-            except Exception:
-                raw_dec = None
-        elif isinstance(ma.get("maintenance_decision"), dict):
-            raw_dec = ma.get("maintenance_decision")
-
-        validated_dec, _ = _validate_and_normalize_decision_for_pdf(
-            raw_dec,
-            expected_motor_id=mid,
-        )
-        trusted = bool(
-            ma.get("is_analysis_trusted", dq.get("is_analysis_trusted", False))
-        ) and (validated_dec is not None and bool(validated_dec.get("is_analysis_trusted", False)))
-
-        if trusted:
-            trusted_count += 1
-        else:
-            untrusted_count += 1
-
-        urgency = (
-            validated_dec["urgency"]
-            if validated_dec is not None and validated_dec.get("urgency") in urgency_counts
-            else URGENCY_VERIFY_TELEMETRY
-        )
-        urgency_counts[urgency] += 1
-        asset_rows.append(
-            {
-                "asset_type": "Electric Motor",
-                "asset_id": str(mid),
-                "condition": _safe_text(status, default="Insufficient Data"),
-                "trust": "Trusted" if trusted else "UNTRUSTED",
-                "urgency": urgency,
-                "quality_score": _format_report_num(dq.get("quality_score"), 1),
-            }
-        )
-
-    for pid in sorted(pump_analyses.keys()):
-        pa = pump_analyses[pid] if isinstance(pump_analyses[pid], dict) else {}
-        status = pa.get("overall_status", "Insufficient Data")
-        condition_counts[status if status in condition_counts else "Insufficient Data"] += 1
-        dq = pa.get("data_quality") if isinstance(pa.get("data_quality"), dict) else {}
-
-        validated_dec, _ = _validate_and_normalize_decision_for_pdf(
-            pa.get("maintenance_decision"),
-            expected_motor_id=pid,
-        )
-        trusted = bool(dq.get("is_analysis_trusted", False)) and (
-            validated_dec is not None and bool(validated_dec.get("is_analysis_trusted", False))
-        )
-        if trusted:
-            trusted_count += 1
-        else:
-            untrusted_count += 1
-
-        urgency = (
-            validated_dec["urgency"]
-            if validated_dec is not None and validated_dec.get("urgency") in urgency_counts
-            else URGENCY_VERIFY_TELEMETRY
-        )
-        urgency_counts[urgency] += 1
-        asset_rows.append(
-            {
-                "asset_type": "Industrial Pump",
-                "asset_id": str(pid),
-                "condition": _safe_text(status, default="Insufficient Data"),
-                "trust": "Trusted" if trusted else "UNTRUSTED",
-                "urgency": urgency,
-                "quality_score": _format_report_num(dq.get("quality_score"), 1),
-            }
-        )
-
-    from src.asset_registry import list_registered_asset_types
-
-    motor_count = len(motor_analyses)
-    pump_count = len(pump_analyses)
-    total_assets = motor_count + pump_count
-    registered_types = list_registered_asset_types()
+    condition_counts = dict(summary["condition_counts"])
+    trusted_count = int(summary["trusted_count"])
+    untrusted_count = int(summary["untrusted_count"])
+    urgency_counts = dict(summary["urgency_counts"])
+    motor_count = int(summary["asset_type_counts"].get("motor", 0))
+    pump_count = int(summary["asset_type_counts"].get("pump", 0))
+    total_assets = int(summary["total_assets"])
+    registered_types = summary["registered_asset_types"]
     active_type_count = (1 if motor_count > 0 else 0) + (1 if pump_count > 0 else 0)
+
+    asset_rows = [
+        {
+            "asset_type": "Electric Motor" if row["asset_type"] == "motor" else "Industrial Pump",
+            "asset_id": _safe_text(row.get("asset_label") or row.get("asset_id"), default="Unknown"),
+            "condition": _safe_text(row.get("overall_status"), default="Insufficient Data"),
+            "trust": "Trusted" if row.get("is_analysis_trusted") else "UNTRUSTED",
+            "urgency": row.get("urgency", URGENCY_VERIFY_TELEMETRY),
+            "quality_score": _format_report_num(row.get("quality_score"), 1),
+        }
+        for row in summary["maintenance_queue"]
+    ]
 
     if total_assets == 0:
         interpretation = (
