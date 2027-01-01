@@ -38,6 +38,7 @@ from src.storage import (
     DatabaseConfigError,
     DatabaseConflictError,
     HistoricalQueryService,
+    PostgresTelemetryRepository,
     SQLiteTelemetryRepository,
     StorageIntegrityError,
     TelemetryPageResult,
@@ -222,56 +223,32 @@ def query_canonical_historian_page(
         resource_id=f"{query.asset_type}:{query.asset_id}",
     )
 
-    backend = resolve_db_backend()
-    if backend == "postgres":
-        # Fail explicitly via factory without falling back to SQLite
-        create_repository(explicit_backend=backend)
-
-    repo_from_auth = getattr(auth_service, "_repo", None)
-    has_env_cfg = any(
-        os.environ.get(k) and str(os.environ.get(k)).strip()
-        for k in ("MHI_DB_PATH", "MHI_AUTH_DB_PATH")
+    repo, should_close = _resolve_canonical_repo_for_read(
+        auth_service, default_db_path=default_db_path
     )
-    if has_env_cfg or not isinstance(repo_from_auth, SQLiteTelemetryRepository):
-        cfg = resolve_database_config(default_path=default_db_path)
-        if isinstance(repo_from_auth, SQLiteTelemetryRepository):
-            if repo_from_auth.db_path.resolve() != cfg.resolved_path:
-                raise DatabaseConflictError(
-                    "Active repository path does not match canonical database configuration."
-                )
-            check_database_compatibility(cfg.resolved_path)
-            return HistoricalQueryService(repo_from_auth).query_history(
-                query, auth_service=auth_service, session_secret=session_secret
-            )
-        repo = create_repository(
-            default_db_path=default_db_path,
-            require_existing_sqlite=True,
-            check_sqlite_compatibility=True,
-            initialize=True,
+    try:
+        return HistoricalQueryService(repo).query_history(
+            query, auth_service=auth_service, session_secret=session_secret
         )
-        try:
-            return HistoricalQueryService(repo).query_history(
-                query, auth_service=auth_service, session_secret=session_secret
-            )
-        finally:
+    finally:
+        if should_close:
             repo.close()
-
-    check_database_compatibility(repo_from_auth.db_path)
-    return HistoricalQueryService(repo_from_auth).query_history(
-        query, auth_service=auth_service, session_secret=session_secret
-    )
 
 
 def _resolve_canonical_repo_for_read(
     auth_service: Any,
     default_db_path: Path | str | None = None,
 ) -> tuple[TelemetryRepository, bool]:
-    """Return (repo, should_close) bound strictly to the canonical DB."""
+    """Return (repo, should_close) bound to the configured backend without leaking pools."""
     backend = resolve_db_backend()
-    if backend == "postgres":
-        create_repository(explicit_backend=backend)
-
     repo_from_auth = getattr(auth_service, "_repo", None)
+
+    if backend == "postgres":
+        if isinstance(repo_from_auth, PostgresTelemetryRepository):
+            return repo_from_auth, False
+        repo = create_repository(explicit_backend="postgres", initialize=True)
+        return repo, True
+
     has_env_cfg = any(
         os.environ.get(k) and str(os.environ.get(k)).strip()
         for k in ("MHI_DB_PATH", "MHI_AUTH_DB_PATH")
@@ -286,6 +263,7 @@ def _resolve_canonical_repo_for_read(
             check_database_compatibility(cfg.resolved_path)
             return repo_from_auth, False
         repo = create_repository(
+            explicit_backend="sqlite",
             default_db_path=default_db_path,
             require_existing_sqlite=True,
             check_sqlite_compatibility=True,

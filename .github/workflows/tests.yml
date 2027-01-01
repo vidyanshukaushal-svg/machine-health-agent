@@ -104,7 +104,7 @@ jobs:
 
       - name: Run PostgreSQL integration tests (fail on any skip)
         run: |
-          python -m pytest tests/test_postgres_repository_3d3c2.py tests/test_postgres_migration_3d3c3.py -v --junitxml=pg_junit.xml
+          python -m pytest tests/test_postgres_repository_3d3c2.py tests/test_postgres_migration_3d3c3.py tests/test_postgres_app_integration_3d3c7.py -v --junitxml=pg_junit.xml
           python -c "
           import xml.etree.ElementTree as ET
           root = ET.parse('pg_junit.xml').getroot()
